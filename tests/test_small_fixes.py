@@ -161,7 +161,7 @@ def test_the_tool_definitions_keep_their_titles():
 def test_append_cannot_rename_or_swallow_a_heading(s3, end, content, separator):
     text = f"# R\n\n{end}"
     store(s3, text)
-    with pytest.raises(ValueError, match="separator.*[Nn]othing was saved"):
+    with pytest.raises(ValueError, match="With this separator.*Nothing was saved"):
         server.append_to_context(NAME, content, separator=separator)
     assert s3.text() == text
 
@@ -225,3 +225,64 @@ def test_one_windows_line_ending_does_not_change_the_rest(s3):
     store(s3, "# R\n\nx\r\ny\n\n## A\n\nred\n\n## B\n\nb\n")
     server.update_subsection(NAME, "a", "## A\n\ngreen", read(f"{NAME}#a")[0])
     assert s3.text() == "# R\n\nx\r\ny\n\n## A\n\ngreen\n\n## B\n\nb\n"
+
+
+# --- from the independent review --------------------------------------------------------------
+
+HIDDEN = "# R\n\n## A\n\n```sh\nrun\n\n## B\n\nb\n\n## C\n\n```sh\n# go\n```\n\n## D\n\nd\n"
+
+
+def test_a_heading_edit_cannot_drop_sections_hidden_by_an_open_code_block(s3):
+    """The open block in A pairs up with the one in C, so B and C look like code."""
+    store(s3, HIDDEN)
+    version = read(f"{NAME}#a")[0]
+    fixed = "## A\n\n```sh\nrun\n```"
+    with pytest.raises(ValueError, match="remove these headings.*b, c"):
+        server.update_subsection(NAME, "a", fixed, version)
+    assert s3.text() == HIDDEN
+    assert "b, c" in server.update_subsection(NAME, "a", fixed, version, allow_removal=True)
+
+
+def test_closing_an_open_code_block_is_not_taken_for_a_removal(s3):
+    store(s3, HIDDEN)
+    fixed = HIDDEN.replace("run\n", "run\n```\n", 1)
+    assert "Removed" not in server.update_context(NAME, fixed, read(NAME)[0])
+    assert s3.text() == fixed
+
+
+def test_replies_say_when_an_address_stops_being_unique(s3):
+    store(s3, "# R\n\n## A\n\na\n\n## B\n\n### Notes\n\nb\n")
+    note = "More than one heading now has the address notes"
+    edit = server.update_subsection(NAME, "a", "## A\n\n### Notes\n\nx", read(f"{NAME}#a")[0])
+    assert note in edit
+    assert f"{NAME}#notes (shared by 2 headings" in server.get_personal_context()
+    assert note in server.append_to_context(NAME, "## Notes\n\ny")
+    assert "More than one" not in server.append_to_context(NAME, "## New\n\ny")
+    whole = server.update_context(NAME, s3.text() + "\n\n## New\n\nz", read(NAME)[0])
+    assert "More than one heading now has the address new" in whole and "notes" not in whole
+
+
+def test_a_partial_address_of_two_equal_headings_says_to_read_the_whole_file(s3):
+    store(s3, "# R\n\n## A\n\n### Notes\n\none\n\n## B\n\n### Notes\n\ntwo\n")
+    with pytest.raises(ValueError, match="2 headings.*'notes'.*whole file"):
+        read(f"{NAME}#note")
+
+
+def test_text_that_cannot_be_stored_is_not_reported_as_maybe_saved(s3):
+    before = s3.text()
+    with pytest.raises(ValueError) as e:
+        server.append_to_context(NAME, "x", separator="\ud800")
+    assert "may or may not" not in str(e.value) and s3.text() == before
+
+
+def test_append_refuses_a_join_that_changes_which_lines_are_code(s3):
+    """Nothing is left open here, but the first line of the block is glued to other text."""
+    store(s3, "# R\n\nx")
+    with pytest.raises(ValueError, match="break a code block"):
+        server.append_to_context(NAME, "~~~~\n~~~\n~~~~", separator="")
+
+
+def test_a_comment_in_a_closed_code_block_is_not_called_a_heading(s3):
+    store(s3, "# R\n\n```sh\n# comment\n```\n\n" + HIDDEN)
+    fixed = "# R\n\n```sh\nx\n```\n\n" + HIDDEN.replace("run\n", "run\n```\n", 1)
+    assert "Removed" not in server.update_context(NAME, fixed, read(NAME)[0])

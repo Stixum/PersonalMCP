@@ -131,12 +131,13 @@ def _save_if_unchanged(key: str, build) -> str:
             if pending and etag != pending[1]:
                 raise unsure
             merged = build(current)
+            body = merged.encode("utf-8")
             if time.monotonic() > deadline:
                 break
             pending_before, pending = pending, (merged, etag)
             try:
                 s3_client.put_object(
-                    Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
+                    Bucket=bucket, Key=key, Body=body, IfMatch=etag
                 )
             except ClientError as e:
                 meta = e.response.get("ResponseMetadata", {})
@@ -361,8 +362,8 @@ def _check_headings_kept(name: str, existing: str, content: str, merged: str) ->
     added = result[len(old):]
     if result[:len(old)] != old or added[len(added) - len(new):] != new:
         raise ValueError(
-            f"With this separator, content would join onto the last line of {name} and "
-            f"change a heading. Nothing was saved. Use a separator made of line breaks, "
+            f"With this separator, a heading in content or at the end of {name} would "
+            f"change. Nothing was saved. Use a separator made of line breaks, "
             f"like the default."
         )
 
@@ -375,7 +376,15 @@ def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = Fals
     """
     def names(text):
         return Counter(_slug(h) for _, _, h in _headings(text))
-    gone = ", ".join((names(old) - names(new)).elements())
+
+    def names_even_in_code(lines):
+        return Counter(_slug(h[1]) for h in map(_heading, lines) if h)
+    missing = names(old) - names(new)
+    broken = _code_blocks(old)[1]
+    if broken is not None:
+        # A block that never closes can make the headings after it look like code.
+        missing |= names_even_in_code(_lines(old)[broken:]) - names_even_in_code(_lines(new))
+    gone = ", ".join(missing.elements())
     if allowed:
         return f". Removed headings: {gone}." if gone else ""
     if gone:
@@ -393,6 +402,16 @@ def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = Fals
         f"{problem} Nothing was saved. If something was left out or cut off, send the full "
         f"text. {meant}, send allow_removal=true."
     )
+
+
+def _note_shared(old: str, new: str) -> str:
+    """Return a note for the reply if a save makes an address fit more than one heading."""
+    before, after = (Counter(_slug(h[2]) for h in _headings(text)) for text in (old, new))
+    shared = ", ".join(a for a, n in after.items() if n > 1 and n > before[a])
+    return (
+        f". More than one heading now has the address {shared}, so it can't be used to read "
+        f"or edit them"
+    ) if shared else ""
 
 
 def _summary(content: str) -> str:
@@ -421,19 +440,21 @@ def _locate_section(
     target = _slug(heading_query)
     heads = _headings(content)
     found = [h for h in heads if _slug(h[2]) == target]
+    if not found and target and not exact_only:
+        found = [h for h in heads if target in _slug(h[2])]
+        addresses = list(dict.fromkeys(_slug(h[2]) for h in found))
+        if len(addresses) > 1:
+            raise ValueError(
+                f"Heading {heading_query!r} is ambiguous. It is part of "
+                f"{', '.join(addresses)}. Use the full address of one."
+            )
+        target = addresses[0] if addresses else target
     if len(found) > 1:
         raise ValueError(
             f"Heading {heading_query!r} is ambiguous: {len(found)} headings share the "
             f"address {target!r}. Read the whole file to see them all. To change one, or to "
             f"give it a name of its own, use update_context."
         )
-    if not found and target and not exact_only:
-        found = [h for h in heads if target in _slug(h[2])]
-        if len(found) > 1:
-            raise ValueError(
-                f"Heading {heading_query!r} is ambiguous. It is part of "
-                f"{', '.join(_slug(h[2]) for h in found)}. Use the full address of one."
-            )
     if not found:
         avail = ", ".join(_slug(h[2]) for h in heads) or "(no headings in this section)"
         raise ValueError(f"Heading {heading_query!r} not found. Available headings: {avail}")
@@ -508,9 +529,11 @@ def _build_manifest(sections: dict[str, str | Exception]) -> str:
         subs = [(lvl, text) for (_, lvl, text) in _headings(content) if lvl >= 2]
         if subs:
             parts.append("Subsections:")
+            times = Counter(_slug(h[2]) for h in _headings(content))
             for lvl, text in subs:
-                indent = "  " * (lvl - 2)
-                parts.append(f"  {indent}- {name}#{_slug(text)}")
+                indent, n = "  " * (lvl - 2), times[_slug(text)]
+                shared = f" (shared by {n} headings: read the whole file)" if n > 1 else ""
+                parts.append(f"  {indent}- {name}#{_slug(text)}{shared}")
     return "\n".join(parts)
 
 
@@ -594,10 +617,10 @@ def update_context(
     if not text.strip():
         raise ValueError("content must be non-empty")
     _check_closed(text)
-    old_size, removed = 0, ""
+    old_size, notes = 0, ""
 
     def build(existing: str) -> str:
-        nonlocal old_size, removed
+        nonlocal old_size, notes
         old_size = len(existing)
         if expected_version and on_top and on_top == _split_version(existing)[0]:
             # The file itself starts with this line, so it is the operator's own text.
@@ -607,12 +630,13 @@ def update_context(
             _check_version(name, expected_version, on_top, existing)
             new = text
         removed = _check_removal(existing, new, allow_removal, whole_file=True)
+        notes = _note_shared(existing, new) + removed
         return new
 
     saved = _save_if_unchanged(f"{name}.md", build)
     return (
         f"Updated {name}.md ({old_size} to {len(saved)} characters, "
-        f"version {_version(saved)}){removed}"
+        f"version {_version(saved)}){notes}"
     )
 
 
@@ -645,17 +669,21 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
     _check_closed(content)
     _check_closed(separator + content)
 
+    note = ""
+
     def build(existing: str) -> str:
+        nonlocal note
         kept = existing.rstrip()
         if not kept:
             return content
         _check_join(name, existing, kept, separator + content)
         merged = kept + separator + content
         _check_headings_kept(name, kept, content, merged)
+        note = _note_shared(kept, merged)
         return merged
 
     _save_if_unchanged(f"{name}.md", build)
-    return f"Appended {len(content)} chars to {name}.md"
+    return f"Appended {len(content)} chars to {name}.md{note}"
 
 
 @mcp.tool(annotations=_REPLACES)
@@ -679,8 +707,8 @@ def update_subsection(
         name: Section name without .md (one of the valid portfolio files).
         heading: The heading identifying the subsection — its slug or heading text,
             the same address used by get_personal_context("name#heading"). Must match
-            exactly one heading (slug equality, no substring); an unknown or ambiguous
-            heading raises with the available slugs.
+            exactly one heading (slug equality, no substring). An unknown heading raises
+            with the available slugs, and one that fits two headings raises as well.
         content: The full replacement for that subsection, INCLUDING its heading line.
             The first non-blank line must be a heading whose level and slug match the
             target — this guards against silently dropping, renaming, or re-leveling
@@ -704,10 +732,10 @@ def update_subsection(
     if not content.strip():
         raise ValueError("content must be non-empty")
     _check_closed(content)
-    old_size, new_size, version, removed = 0, 0, "", ""
+    old_size, new_size, version, notes = 0, 0, "", ""
 
     def build(existing: str) -> str:
-        nonlocal old_size, new_size, version, removed
+        nonlocal old_size, new_size, version, notes
         start, end, level, text = _locate_section(existing, heading, exact_only=True)
         newline = "\r\n" if existing.count("\r\n") * 2 > existing.count("\n") else "\n"
         new_block = re.sub(r"\r?\n", newline, content).strip("\r\n")
@@ -754,12 +782,13 @@ def update_subsection(
         merged = "".join(parts).rstrip("\r\n") + newline
         # Worked out before the save, so nothing can fail between saving and replying.
         version = _version(_slice_section(merged, heading))
+        notes = _note_shared(existing, merged) + removed
         return merged
 
     _save_if_unchanged(f"{name}.md", build)
     return (
         f"Replaced {name}#{_slug(heading)} ({old_size} to {new_size} characters, "
-        f"version {version}){removed}"
+        f"version {version}){notes}"
     )
 
 

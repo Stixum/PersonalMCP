@@ -66,7 +66,7 @@ The other two modes start with a version line, described under [Versions](#versi
 
 **`section="<name>#<heading>"`** — one subsection. Matching tries slug equality first,
 then falls back to a slug *substring* match, so `operational-rules#deploy` finds the
-deploy rule. If more than one heading fits, it raises and names them rather than guess. A
+deploy rule. If more than one heading fits, it raises rather than guess. A
 miss raises with the available slugs listed, which makes recovery a one-shot retry.
 
 A heading with no Latin letters or digits is addressed by its own text, with hyphens for
@@ -123,11 +123,11 @@ Each of these raises and saves nothing:
 - **Pairing up with an old stray fence.** If the file already has a block that never closes,
   new text with a code block could pair up with it and hide headings. The error gives the
   line to fix first.
-- **Gluing text onto a fence or a heading.** With a `separator` that has no line break,
-  `append_to_context` refuses text that would join the file's last line and break a block or
-  change a heading.
+- **Gluing text onto a fence or a heading.** `append_to_context` refuses a `separator` that
+  would break a code block or change a heading where the two texts meet.
 - **A second heading with the same address**, when `update_subsection` would add one to the
-  section it replaces. Neither could be read or edited by its address afterwards.
+  section it replaces. Neither could be read or edited by its address afterwards. Two equal
+  headings elsewhere in a file are allowed, and the reply says so.
 - **A setting the tool doesn't have**, such as `dry_run`. There is no dry run. The read tool
   refuses these too.
 
