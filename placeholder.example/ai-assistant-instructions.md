@@ -6,7 +6,8 @@ says "I like Y," this file says "**when** Z **happens**, **do** W."
 
 ## Typical sections
 
-- **At session start** — what to read before doing anything (e.g., a knowledge-base index, project overview)
+- **At session start** — what to read before doing anything (e.g., a knowledge-base index, project overview).
+  Call this heading `## 1. At the start of every session` and keep it short: the index shows its text to every client
 - **When working in a worktree / isolated branch** — path conventions to respect
 - **After a deploy or significant change** — what notes to update, what to verify
 - **When public docs are affected** — sync requirements

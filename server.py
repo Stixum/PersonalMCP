@@ -12,6 +12,7 @@ Environment variables required:
 
 import asyncio
 import hashlib
+import logging
 import os
 import random
 import re
@@ -19,13 +20,16 @@ import time
 import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import model_validator
+from pydantic import ValidationError, model_validator
 
 from auth import BearerAuthMiddleware
 
@@ -42,11 +46,81 @@ PORTFOLIO_FILES = [
     "current-projects",
 ]
 
+# Sent to every client when it connects. Claude Code shows it at the start of each session,
+# before any tool is loaded, and cuts it at 4,096 characters. This repo is public: generic
+# words only.
+INSTRUCTIONS = """\
+This server holds the user's own standing context and instructions: who they are, how they want \
+answers and text written, their rules for AI assistants, and their tools, goals, and current \
+projects.
+
+At the start of a session, before you answer or act, call get_personal_context with no \
+arguments. It returns a short index with the user's rule for starting a session. Do this for \
+anything you make or decide for them (writing, code, plans, research, advice), even when the \
+request looks small and doesn't ask for it. Then read only the parts the task needs.
+
+Skip it if another session started you and its brief already gives the user's preferences for \
+this task, if you are a helper with one small task, or for a quick factual question.
+"""
+
+
+class Refusal(ValueError):
+    """An error for the client. `kind` goes in the log, where the message must not."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+_log = logging.getLogger("personal_context")
+_log.setLevel(logging.INFO)  # Lambda's default lets only warnings through
+
+
+def _result_kind(error: BaseException) -> str:
+    """Name the kind of error in a few fixed words, never with text from the client or a file."""
+    cause = error.__cause__ or error
+    if isinstance(cause, Refusal):
+        return cause.kind
+    if isinstance(cause, ValidationError):
+        return "bad-setting"
+    if isinstance(cause, ClientError):
+        return f"s3-{cause.response.get('Error', {}).get('Code')}"
+    return type(cause).__name__
+
+
+class _LoggedFastMCP(FastMCP):
+    """Logs one line per tool call: tool, file, size, and result. No content or headings."""
+
+    async def call_tool(self, name, arguments):
+        known = self._tool_manager.get_tool(name)
+        reads = bool(known and known.annotations.readOnlyHint)
+        address = arguments.get("section" if reads else "name") or ""
+        file = address.partition("#")[0] if isinstance(address, str) else "unknown"
+        if file not in PORTFOLIO_FILES:
+            file = "index" if reads and not address else "unknown"
+        sent = arguments.get("content")
+        size = len(sent) if isinstance(sent, str) else 0
+        result = "unfinished"
+        try:
+            answer = await super().call_tool(name, arguments)
+            if reads:
+                size = sum(len(block.text) for block in answer)
+            result = "ok"
+            return answer
+        except Exception as e:
+            result = _result_kind(e)
+            raise
+        finally:
+            _log.info("tool_call tool=%s file=%s size=%d result=%s",
+                      name if known else "unknown", file, size, result)
+
+
 # DNS-rebinding protection is unnecessary for a Lambda deployment (no direct
 # localhost exposure); disabling avoids 421 responses on non-localhost hosts.
-mcp = FastMCP("personal-context", stateless_http=True, transport_security=TransportSecuritySettings(
-    enable_dns_rebinding_protection=False,
-))
+mcp = _LoggedFastMCP(
+    "personal-context", instructions=INSTRUCTIONS, stateless_http=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
 # boto3's defaults (60s timeouts, 5 tries) let one stuck call outlast the Lambda. See
 # _SAVE_DEADLINE before changing these.
 s3_client = boto3.client("s3", config=Config(
@@ -74,8 +148,22 @@ _require_conditional_writes(s3_client)
 _cache: dict[str, tuple[str, str]] = {}
 
 
-def _fetch(key: str) -> str:
-    """Fetch an S3 object, using a cached copy when the ETag matches."""
+def _header_date(error: ClientError) -> datetime | None:
+    """Return the save date S3 sends along with a 304, or None."""
+    headers = error.response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+    try:
+        return parsedate_to_datetime(headers["last-modified"])
+    except (KeyError, ValueError):
+        return None
+
+
+def _fetch_dated(key: str) -> tuple[str, datetime | None]:
+    """
+    Fetch an S3 object and the date it was last saved (None if S3 didn't say).
+
+    Uses a cached copy when the ETag matches. The date always comes from this answer, not
+    from the cache: saving the same text again changes the date but not the ETag.
+    """
     bucket = os.environ["S3_BUCKET"]
     cached = _cache.get(key)
     kwargs = {"Bucket": bucket, "Key": key}
@@ -85,13 +173,18 @@ def _fetch(key: str) -> str:
         response = s3_client.get_object(**kwargs)
     except ClientError as e:
         if e.response.get("Error", {}).get("Code") == "304":
-            return cached[1]
+            return cached[1], _header_date(e)
         raise
     content = response["Body"].read().decode("utf-8")
     etag = response.get("ETag", "")
     if etag:
         _cache[key] = (etag, content)
-    return content
+    return content, response.get("LastModified")
+
+
+def _fetch(key: str) -> str:
+    """Fetch the text of an S3 object."""
+    return _fetch_dated(key)[0]
 
 
 # No S3 call in a save starts later than this many seconds in. A call that gets stuck
@@ -112,7 +205,8 @@ def _save_if_unchanged(key: str, build) -> str:
     """
     bucket = os.environ["S3_BUCKET"]
     deadline = time.monotonic() + _SAVE_DEADLINE
-    unsure = ValueError(
+    unsure = Refusal(
+        "maybe-saved",
         f"{key} may or may not have been saved: S3 gave no clear answer. Read it again "
         f"and check before retrying."
     )
@@ -158,7 +252,8 @@ def _save_if_unchanged(key: str, build) -> str:
         raise
     if pending:
         raise unsure
-    raise ValueError(
+    raise Refusal(
+        "busy",
         f"{key} could not be saved in time: it kept changing, or S3 was slow. Nothing "
         f"was saved; try again."
     )
@@ -198,14 +293,16 @@ def _check_version(address: str, expected: str, on_top: str, *current: str) -> N
     found = re.search(r"\b[0-9a-f]{12}\b", expected.lower())
     sent = [v for v in (found and found.group(), on_top) if v]
     if not sent:
-        raise ValueError(
+        raise Refusal(
+            "no-version",
             f"expected_version is required, and nothing was saved. Read {read_again}, make "
             f"your change to that text, and send the version from its first line (as "
             f"expected_version, or by leaving that line at the top of content)."
         )
     for version in sent:
         if version not in map(_version, current):
-            raise ValueError(
+            raise Refusal(
+                "old-version",
                 f"{address} changed since version {version!r} was read, so nothing was "
                 f"saved. Read {read_again} again, redo your change on the new text, and "
                 f"send the new version."
@@ -313,7 +410,8 @@ def _check_closed(content: str) -> None:
     """Raise if a code block in `content` is broken, a sign that text is missing."""
     broken = _code_blocks(content)[1]
     if broken is not None:
-        raise ValueError(
+        raise Refusal(
+            "code-block",
             f"content has a code block that never closes, or that another one opens in: "
             f"line {broken + 1} ({_lines(content)[broken].strip()}). Nothing was "
             f"saved. If text was cut off, send all of it. If the closing line is missing, "
@@ -339,7 +437,8 @@ def _check_join(name: str, existing: str, *parts: str) -> None:
     inside, broken = _code_blocks(merged)
     already_broken = _code_blocks(existing)[1]
     if already_broken is not None and inside != expected:
-        raise ValueError(
+        raise Refusal(
+            "code-block",
             f"{name} already has a code block that never closes, or that another one opens "
             f"in: line {already_broken + 1} ({_lines(existing)[already_broken].strip()}). "
             f"It would pair up with the new text and could hide headings, so nothing was "
@@ -347,7 +446,8 @@ def _check_join(name: str, existing: str, *parts: str) -> None:
             f"line, and save it with update_context."
         )
     if already_broken is None and (inside != expected or broken is not None):
-        raise ValueError(
+        raise Refusal(
+            "separator",
             f"With this separator, content would join onto the last line of {name} and "
             f"break a code block. Nothing was saved. Use a separator that starts with a "
             f"line break."
@@ -361,7 +461,8 @@ def _check_headings_kept(name: str, existing: str, content: str, merged: str) ->
     old, new, result = heads(existing), heads(content), heads(merged)
     added = result[len(old):]
     if result[:len(old)] != old or added[len(added) - len(new):] != new:
-        raise ValueError(
+        raise Refusal(
+            "separator",
             f"With this separator, a heading in content or at the end of {name} would "
             f"change. Nothing was saved. Use a separator made of line breaks, "
             f"like the default."
@@ -388,17 +489,20 @@ def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = Fals
     if allowed:
         return f". Removed headings: {gone}." if gone else ""
     if gone:
+        kind = "removal"
         problem = f"This would remove these headings and the text under them: {gone}."
         meant = (
             "If you mean to remove it or to rename a heading, or if it is only a # line in "
             "a code block that you are closing"
         )
     elif whole_file and len(new) * 10 < len(old) * 7:
+        kind = "shrink"
         problem = f"This would shrink the file from {len(old)} to {len(new)} characters."
         meant = "If you mean to remove it"
     else:
         return ""
-    raise ValueError(
+    raise Refusal(
+        kind,
         f"{problem} Nothing was saved. If something was left out or cut off, send the full "
         f"text. {meant}, send allow_removal=true."
     )
@@ -444,20 +548,24 @@ def _locate_section(
         found = [h for h in heads if target in _slug(h[2])]
         addresses = list(dict.fromkeys(_slug(h[2]) for h in found))
         if len(addresses) > 1:
-            raise ValueError(
+            raise Refusal(
+                "ambiguous",
                 f"Heading {heading_query!r} is ambiguous. It is part of "
                 f"{', '.join(addresses)}. Use the full address of one."
             )
         target = addresses[0] if addresses else target
     if len(found) > 1:
-        raise ValueError(
+        raise Refusal(
+            "ambiguous",
             f"Heading {heading_query!r} is ambiguous: {len(found)} headings share the "
             f"address {target!r}. Read the whole file to see them all. To change one, or to "
             f"give it a name of its own, use update_context."
         )
     if not found:
         avail = ", ".join(_slug(h[2]) for h in heads) or "(no headings in this section)"
-        raise ValueError(f"Heading {heading_query!r} not found. Available headings: {avail}")
+        raise Refusal(
+            "no-heading", f"Heading {heading_query!r} not found. Available headings: {avail}"
+        )
     start, level, text = found[0]
     end = next(
         (i for (i, lvl, _) in heads if i > start and lvl <= level),
@@ -472,41 +580,90 @@ def _slice_section(content: str, heading_query: str) -> str:
     return "".join(_split_lines(content)[start:end]).strip()
 
 
-def _try_fetch(name: str) -> str | Exception:
+# The heading in ai-assistant-instructions whose text the index shows, with or without a
+# number in front, and the most of it that is shown.
+_START_RULE_RE = re.compile(r"(\d+-)?at-the-start-of-every-session")
+START_RULE_LIMIT = 2000
+
+# Claude Code puts a longer answer in a file instead of the chat.
+_LONGEST_ANSWER = 50_000
+
+
+def _try_fetch(name: str) -> tuple[str, datetime | None] | Exception:
     try:
-        return _fetch(f"{name}.md")
+        return _fetch_dated(f"{name}.md")
     except Exception as e:
         return e
 
 
-def _build_manifest(sections: dict[str, str | Exception]) -> str:
+def _problem(file: tuple[str, datetime | None] | Exception) -> str:
+    """Say why a file has nothing to show, or return ""."""
+    if isinstance(file, Exception):
+        code = isinstance(file, ClientError) and file.response["Error"].get("Code")
+        return f"could not be read: {code or type(file).__name__}"
+    return "" if file[0].strip() else "empty"
+
+
+def _saved(date: datetime | None) -> str:
+    return f"last saved {date:%Y-%m-%d}" if date else "save date unknown"
+
+
+def _start_rule(file: tuple[str, datetime | None] | Exception) -> str:
+    """Return the text under the start rule's heading, or a note on why it isn't there."""
+    name = "ai-assistant-instructions"
+    bad = _problem(file)
+    if bad:
+        return f"({name} {'is empty' if bad == 'empty' else bad}, so no rule is shown)"
+    content = file[0]
+    found = [s for s in (_slug(h[2]) for h in _headings(content)) if _START_RULE_RE.fullmatch(s)]
+    if len(found) != 1:
+        many = "more than one heading" if found else "no heading"
+        return f'({name} has {many} called "At the start of every session", so no rule is shown)'
+    start, end, _, _ = _locate_section(content, found[0], exact_only=True)
+    rule = "".join(_split_lines(content)[start + 1:end]).strip()
+    address = f"{name}#{found[0]}"
+    if not rule:
+        return f"({address} has no text, so no rule is shown)"
+    if len(rule) > START_RULE_LIMIT:
+        cut = rule[:START_RULE_LIMIT]
+        rule = (cut[:cut.rfind("\n")] if "\n" in cut else cut).rstrip() + (
+            f'\n\n(cut here; the rest is in get_personal_context("{address}"))')
+    return f"(from {address}; the user's own rule for AI assistants)\n\n{rule}"
+
+
+def _build_manifest(files: dict[str, tuple[str, datetime | None] | Exception]) -> str:
     """
     Build the lightweight index returned by a no-argument call.
 
-    Includes `identity` in full (small and always relevant) plus, for every other
-    section, its size, a one-line summary, and the addressable heading slugs. The
-    caller uses this to pull only what a task needs instead of the whole portfolio.
-    A section that is an exception is listed as unreadable, with the reason.
+    Includes `identity` in full (small and always relevant) and the rule for starting a
+    session plus, for every other section, its size, save date, a one-line summary, and the
+    addressable heading slugs. The caller uses this to pull only what a task needs instead
+    of the whole portfolio. A section that is an exception is listed as unreadable, with
+    the reason.
     """
-    def problem(content):
-        if isinstance(content, Exception):
-            code = isinstance(content, ClientError) and content.response["Error"].get("Code")
-            return f"could not be read: {code or type(content).__name__}"
-        return "" if content.strip() else "empty"
-
-    identity = sections["identity"]
-    bad = problem(identity)
+    identity = files["identity"]
+    bad = _problem(identity)
     parts = [
         "# Personal context — index",
         "",
         'Pull only what you need: call get_personal_context("<section>") for a '
         'whole section, or get_personal_context("<section>#<heading-slug>") for a '
         "single subsection. The addressable slugs are listed under each section "
-        "below. (A no-argument call returns this index, not the full portfolio.)",
+        "below. (A no-argument call returns this index, not the full portfolio.) "
+        "Each section shows the day it was last saved (UTC). If you rely on something that "
+        "changes over time, such as a project's status, from one saved long ago, say it may be "
+        "out of date.",
         "",
         "---",
         "",
-        f"(identity {'is empty' if bad == 'empty' else bad})" if bad else identity.strip(),
+        f"(identity {'is empty' if bad == 'empty' else bad})" if bad else (
+            f"{identity[0].strip()}\n\n(identity: {_saved(identity[1])})"),
+        "",
+        "---",
+        "",
+        "## At the start of every session",
+        "",
+        _start_rule(files["ai-assistant-instructions"]),
         "",
         "---",
         "",
@@ -515,14 +672,16 @@ def _build_manifest(sections: dict[str, str | Exception]) -> str:
     for name in PORTFOLIO_FILES:
         if name == "identity":
             continue
-        content = sections[name]
-        if problem(content):
-            parts += ["", f"### {name}  ({problem(content)})"]
+        if _problem(files[name]):
+            parts += ["", f"### {name}  ({_problem(files[name])})"]
             continue
+        content, date = files[name]
         size = len(content)
         size_str = f"{size / 1000:.1f}K chars" if size >= 1000 else f"{size} chars"
         parts.append("")
-        parts.append(f"### {name}  ({size_str})")
+        too_long = len(_with_version(content)) > _LONGEST_ANSWER
+        by_heading = ", read this one by heading" if too_long else ""
+        parts.append(f"### {name}  ({size_str}, {_saved(date)}{by_heading})")
         summary = _summary(content)
         if summary:
             parts.append(summary)
@@ -537,15 +696,20 @@ def _build_manifest(sections: dict[str, str | Exception]) -> str:
     return "\n".join(parts)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+# Plain text only, or every read would send the text twice. The writes keep the structured
+# copy: an app that still has an older tool list may reject an answer without it, and a save
+# would then look failed after it landed.
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=False
+)
 def get_personal_context(section: str = "") -> str:
     """
-    Read the operator's personal context from the portfolio.
+    Read the user's personal context from the portfolio.
 
     Three call modes:
-      - No argument: returns a lightweight INDEX — `identity` in full plus, for
-        every other section, its size, a one-line summary, and the addressable
-        heading slugs. Start here to see what exists, then pull what you need.
+      - No argument: returns a lightweight INDEX — `identity` in full, the user's rule
+        for starting a session and, for every other section, its size, save date, a one-line
+        summary, and the addressable heading slugs. Start here, then pull what you need.
         (It does NOT return the full portfolio; that is too large to load at once.)
       - section="<name>": returns that whole section.
       - section="<name>#<heading-slug>": returns just that subsection of the file
@@ -563,23 +727,25 @@ def get_personal_context(section: str = "") -> str:
     if "#" in section:
         name, _, heading = section.partition("#")
         if name not in PORTFOLIO_FILES:
-            raise ValueError(
+            raise Refusal(
+                "no-file",
                 f"Unknown section {name!r}. Valid sections: {', '.join(PORTFOLIO_FILES)}"
             )
         return _with_version(_slice_section(_fetch(f"{name}.md"), heading))
 
     if section:
         if section not in PORTFOLIO_FILES:
-            raise ValueError(
+            raise Refusal(
+                "no-file",
                 f"Unknown section {section!r}. Valid sections: {', '.join(PORTFOLIO_FILES)}"
             )
         return _with_version(_fetch(f"{section}.md"))
 
     with ThreadPoolExecutor(max_workers=len(PORTFOLIO_FILES)) as pool:
-        contents = list(pool.map(_try_fetch, PORTFOLIO_FILES))
-    if all(isinstance(content, Exception) for content in contents):
-        raise contents[0]
-    return _build_manifest(dict(zip(PORTFOLIO_FILES, contents)))
+        files = list(pool.map(_try_fetch, PORTFOLIO_FILES))
+    if all(isinstance(file, Exception) for file in files):
+        raise files[0]
+    return _build_manifest(dict(zip(PORTFOLIO_FILES, files)))
 
 
 _REPLACES = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
@@ -611,11 +777,12 @@ def update_context(
     """
     on_top, text = _split_version(content)
     if name not in PORTFOLIO_FILES:
-        raise ValueError(
+        raise Refusal(
+            "no-file",
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
     if not text.strip():
-        raise ValueError("content must be non-empty")
+        raise Refusal("empty", "content must be non-empty")
     _check_closed(text)
     old_size, notes = 0, ""
 
@@ -661,11 +828,12 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
     if on_top in map(_version, (text, lf, lf + "\n")):
         content = text  # copied from a read; any other such line is the operator's text
     if name not in PORTFOLIO_FILES:
-        raise ValueError(
+        raise Refusal(
+            "no-file",
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
     if not content.strip():
-        raise ValueError("content must be non-empty")
+        raise Refusal("empty", "content must be non-empty")
     _check_closed(content)
     _check_closed(separator + content)
 
@@ -726,11 +894,12 @@ def update_subsection(
     """
     on_top, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
-        raise ValueError(
+        raise Refusal(
+            "no-file",
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
     if not content.strip():
-        raise ValueError("content must be non-empty")
+        raise Refusal("empty", "content must be non-empty")
     _check_closed(content)
     old_size, new_size, version, notes = 0, 0, "", ""
 
@@ -742,13 +911,15 @@ def update_subsection(
         first = next((ln for ln in _lines(new_block) if ln.strip()), "")
         found = _heading(first)
         if not found or found[0] != level or _slug(found[1]) != _slug(text):
-            raise ValueError(
+            raise Refusal(
+                "wrong-heading",
                 f"Replacement for {name}#{_slug(text)} must begin with the heading "
                 f"{'#' * level} {text!r} (matching level and slug); got {first!r}. "
                 f"Use update_context to rename or restructure."
             )
         if sum(_slug(h) == _slug(text) for _, _, h in _headings(new_block)) > 1:
-            raise ValueError(
+            raise Refusal(
+                "same-heading",
                 f"content has more than one heading with the address {_slug(text)!r}, so "
                 f"none of them could be read or edited by it. Nothing was saved. Give the "
                 f"others another name."
@@ -764,9 +935,10 @@ def update_subsection(
                     f"{name}#{_slug(text)}", expected_version, on_top,
                     _slice_section(existing, heading), existing,
                 )
-        except ValueError as e:
+        except Refusal as e:
             if adds_heading:
-                raise ValueError(
+                raise Refusal(
+                    e.kind,
                     f"content has another heading at level {level} or higher, so this "
                     f"needs the version of the whole file. {e}"
                 ) from e
@@ -836,8 +1008,10 @@ def _check_unknown_settings_are_refused(*tools) -> None:
         try:
             # In a thread of its own, because asyncio.run clears the caller's event loop.
             with ThreadPoolExecutor(max_workers=1) as pool:
+                # FastMCP's own method, so that these calls aren't logged.
                 pool.submit(
-                    asyncio.run, mcp.call_tool(fn.__name__, call | {"no_such_setting": True})
+                    asyncio.run,
+                    FastMCP.call_tool(mcp, fn.__name__, call | {"no_such_setting": True}),
                 ).result()
         except Exception as e:
             if "no_such_setting" in str(e):

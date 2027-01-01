@@ -121,6 +121,21 @@ Writes pop their own key. The index path fetches all ten keys through a
 
 ---
 
+## Logs
+
+Each tool call writes one line:
+
+```
+tool_call tool=get_personal_context file=current-projects size=5120 result=ok
+```
+
+`file` is one of the ten names, `index`, or `unknown`. `size` is the length in characters of the
+text that was read, or that the client sent to be saved. `result` is `ok` or the kind of error,
+such as `no-heading`, `old-version`, `bad-setting`, or `s3-SlowDown`. Headings, content, error
+messages, and anything else the client sent are never logged, because they can be personal.
+
+---
+
 ## Cold start
 
 Three choices, in order of impact:
