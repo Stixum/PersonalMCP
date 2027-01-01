@@ -109,6 +109,17 @@ aws lambda add-permission --function-name personal-mcp-server --qualifier live \
 
 ## 5. Deploy
 
+Run the tests first, on the package versions that ship. An older local environment can pass
+while the pinned versions fail:
+
+```bash
+python3.13 -m venv .venv-pinned
+.venv-pinned/bin/pip install -r requirements.txt -r requirements-dev.txt boto3
+.venv-pinned/bin/python -m pytest tests/
+```
+
+`boto3` isn't pinned because Lambda supplies its own. Then deploy:
+
 ```bash
 ./deploy.sh
 ```
@@ -184,7 +195,8 @@ MCP tools since your last pull. With versioning on it's recoverable; without it,
 Three paths, in descending order of preference:
 
 1. **`update_subsection`** from any MCP client — rewrites one heading in place.
-2. **`update_context`** — full-file replace, for restructuring.
+2. **`update_context`** — full-file replace, for restructuring. Removing or renaming a
+   heading needs `allow_removal=true`.
 3. **`aws s3 cp`** for a single file, after pulling current content down.
 
 No redeploy is needed for any of them. Redeploy only when `server.py` or `auth.py`

@@ -3,7 +3,7 @@ package/
 function.zip
 
 # Python
-.venv/
+.venv*/
 __pycache__/
 *.pyc
 .pytest_cache/

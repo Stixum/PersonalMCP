@@ -4,6 +4,9 @@ A save must not remove more than the client said it would.
 Same in-memory S3 as test_lost_edits.py. All content here is made up.
 """
 import asyncio
+import os
+import subprocess
+import sys
 import time
 
 import pytest
@@ -50,6 +53,19 @@ def test_children_go_when_the_client_says_so(s3):
     version, _ = read(f"{NAME}#fruit")
     server.update_subsection(NAME, "fruit", "## Fruit\n\nNew.", version, allow_removal=True)
     assert s3.text() == "# Rules\n\nIntro.\n\n## Fruit\n\nNew.\n\n## Tools\n\nhammer\n"
+
+
+def test_the_reply_names_what_was_removed(s3):
+    store(s3, FAMILY)
+    version, _ = read(f"{NAME}#fruit")
+    reply = server.update_subsection(
+        NAME, "fruit", "## Fruit\n\n### Pears\n\ngreen", version, allow_removal=True)
+    assert reply.endswith("Removed headings: apples.")
+    version, text = read(NAME)
+    reply = server.update_context(NAME, text[: text.index("## Tools")], version, allow_removal=True)
+    assert reply.endswith("Removed headings: tools.")
+    version, text = read(NAME)
+    assert "Removed" not in server.update_context(NAME, text + "x\n", version, allow_removal=True)
 
 
 def test_children_sent_back_need_no_permission(s3):
@@ -197,6 +213,17 @@ def test_a_stray_fence_already_in_the_file_does_not_hide_headings(s3):
     assert s3.text() == STRAY
 
 
+def test_repairing_a_block_with_a_comment_in_it_says_how(s3):
+    """Until the block is closed, its comment counts as a heading."""
+    text = "# R\n\n## A\n\n```sh\n# build it\nmake\n\n## B\n\nb\n"
+    store(s3, text)
+    fixed = text.replace("make\n", "make\n```\n")
+    with pytest.raises(ValueError, match="build-it.*only a # line in a code block.*allow_removal"):
+        server.update_context(NAME, fixed, read(NAME)[0])
+    server.update_context(NAME, fixed, read(NAME)[0], allow_removal=True)
+    assert [h[2] for h in server._headings(s3.text())] == ["R", "A", "B"]
+
+
 def test_a_code_block_after_a_stray_fence_is_still_code(s3):
     """Or writing to "x" would delete everything after it, Kept included, unnoticed."""
     text = (
@@ -216,6 +243,74 @@ def test_finding_code_blocks_is_fast_on_a_big_file(line):
     start = time.perf_counter()
     server._code_blocks("```\n" + f"{line}\n" * (65_000 // len(line)) + "x\n")
     assert time.perf_counter() - start < 2
+
+
+def test_a_stray_fence_cannot_be_closed_by_new_text(s3):
+    """The file would end up with every block closed, and New hidden inside one."""
+    store(s3, STRAY)
+    text = "## New\n\n````\n```\n````"
+    assert server._code_blocks(f"{STRAY}\n{text}")[1] is None
+    with pytest.raises(ValueError, match="line 5"):
+        server.append_to_context(NAME, text)
+    assert s3.text() == STRAY
+
+
+def test_new_code_that_would_turn_into_text_is_refused(s3):
+    """As many lines of code as before, but not the same ones."""
+    text = "# R\n\n```"
+    store(s3, text)
+    with pytest.raises(ValueError, match="line 3"):
+        server.append_to_context(NAME, "```\nx\n```")
+    assert s3.text() == text
+
+
+def test_headings_with_the_same_names_do_not_hide_a_swap(s3):
+    """X and Z would vanish into code while two lines of code became X and Z."""
+    text = (
+        "# T\n\n```\n\n## X\n\nold x\n\n## Z\n\nreal z text\n\n"
+        "~~~\n    ```\n## X\n## Z\n~~~\n"
+    )
+    store(s3, text)
+    version, _ = read(f"{NAME}#x")
+    with pytest.raises(ValueError, match="line 3"):
+        server.update_subsection(NAME, "x", "## X\n\n- item\n  ```\n  code\n  ```", version)
+    assert s3.text() == text
+
+
+def test_the_stray_fence_message_fits_a_block_that_another_opens_in(s3):
+    store(s3, "# R\n\n```sh\na\n\n```sh\nb\n```\n\n~~~\n\n## B\n")
+    with pytest.raises(ValueError, match="never closes, or that another one opens in: line 3"):
+        server.append_to_context(NAME, "~~~\nx\n~~~")
+
+
+@pytest.mark.parametrize("end, content", [
+    ("```\n# comment\n```", "x"),                       # the closing line becomes "```x"
+    ("text\n``", "`x\nmore"),                           # two halves make a fence
+    ("text\n``", "`x\n## New\n```\ncode\n```"),
+    ("text\n``", "`\n## New\n````\n```\n````"),           # every block still closes
+])
+def test_content_glued_onto_the_last_line_cannot_break_a_code_block(s3, end, content):
+    text = f"# R\n\n## A\n\n{end}"
+    store(s3, text)
+    with pytest.raises(ValueError, match="separator.*[Nn]othing was saved"):
+        server.append_to_context(NAME, content, separator="")
+    assert s3.text() == text
+    server.append_to_context(NAME, "fine", separator="\n")
+    assert s3.text() == f"{text}\nfine"
+
+
+def test_gluing_plain_text_still_works(s3):
+    store(s3, CODE)
+    server.append_to_context(NAME, "!", separator="")
+    assert s3.text() == CODE.rstrip() + "!"
+
+
+def test_the_version_in_the_reply_is_that_of_the_saved_text(s3):
+    """Windows line endings in the sent text are not what a read gives back."""
+    reply = server.update_subsection(
+        NAME, "apples", "## Apples\r\n\r\ngreen\r\n", read(f"{NAME}#apples")[0])
+    version, _ = read(f"{NAME}#apples")
+    assert f"version {version}" in reply
 
 
 def test_saves_without_a_code_block_still_work_next_to_a_stray_fence(s3):
@@ -240,11 +335,55 @@ def test_an_unknown_setting_is_refused_not_ignored(s3, tool, args):
     version = read(NAME)[0]
     if tool != "append_to_context":
         args = args | {"expected_version": version, "allow_removal": True}
-    with pytest.raises(ToolError, match="dry_run"):
+    with pytest.raises(ToolError, match="dry_run.*Nothing was saved.*no dry run"):
         asyncio.run(server.mcp.call_tool(tool, {"name": NAME, **args, "dry_run": True}))
     assert s3.text() == before
     asyncio.run(server.mcp.call_tool(tool, {"name": NAME, **args}))
     assert s3.text() != before
+
+
+def test_the_refusal_does_not_repeat_the_content(s3):
+    with pytest.raises(ToolError) as e:
+        asyncio.run(server.mcp.call_tool(
+            "append_to_context", {"name": "x", "content": "private", "dry_run": True}))
+    assert "ivate" not in str(e.value) and "input_value" not in str(e.value)
+
+
+@pytest.mark.parametrize("tool", ["update_context", "append_to_context", "update_subsection"])
+def test_the_server_does_not_start_if_unknown_settings_get_through(s3, monkeypatch, tool):
+    """As after an upgrade of FastMCP that no longer uses the model we changed."""
+    metadata = server.mcp._tool_manager.get_tool(tool).fn_metadata
+    server._check_unknown_settings_are_refused(getattr(server, tool))
+    monkeypatch.setattr(metadata, "arg_model", metadata.arg_model.__base__)
+    with pytest.raises(RuntimeError, match=tool):
+        server._check_unknown_settings_are_refused(getattr(server, tool))
+
+
+def test_the_check_runs_when_the_server_starts():
+    code = (
+        "from mcp.server.fastmcp.tools.base import Tool\n"
+        "async def run(self, *args, **kwargs): return 'saved'\n"
+        "Tool.run = run\n"
+        "import server\n"
+    )
+    env = os.environ | {"AWS_DEFAULT_REGION": "us-east-1"}
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, timeout=60, capture_output=True, text=True)
+    assert "RuntimeError: update_context does not refuse unknown arguments" in result.stderr
+
+
+def test_the_server_starts_inside_a_running_event_loop_and_leaves_it_alone():
+    code = (
+        "import asyncio\n"
+        "async def main():\n"
+        "    import server\n"
+        "    return asyncio.get_running_loop() is asyncio.get_event_loop()\n"
+        "loop = asyncio.new_event_loop(); asyncio.set_event_loop(loop)\n"
+        "assert loop.run_until_complete(main())\n"
+        "assert asyncio.get_event_loop() is loop\n"
+    )
+    env = os.environ | {"AWS_DEFAULT_REGION": "us-east-1"}
+    subprocess.run([sys.executable, "-c", code], check=True, env=env, timeout=60)
 
 
 def test_clients_are_told_unknown_settings_are_refused():

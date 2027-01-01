@@ -10,6 +10,7 @@ Environment variables required:
   S3_BUCKET         - S3 bucket name containing the 10 .md files
 """
 
+import asyncio
 import hashlib
 import os
 import random
@@ -22,6 +23,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import model_validator
 
 from auth import BearerAuthMiddleware
 
@@ -292,42 +294,59 @@ def _check_closed(content: str) -> None:
         )
 
 
-def _check_stray_fence(name: str, existing: str, merged: str, *parts: str) -> None:
+def _check_join(name: str, existing: str, *parts: str) -> None:
     """
-    Raise if a broken code block already in the file pairs up with a fence in the new text.
+    Raise if joining `parts` into the new file changes what counts as code in any of them.
 
-    That would hide the headings between them, so they could no longer be read or edited.
+    A broken code block already in the file can pair up with a fence in the new text, and
+    a separator without a line break can glue two lines into a fence. Either one can hide
+    headings, so they could no longer be read or edited.
     """
-    broken = _code_blocks(existing)[1]
-    if broken is None:
-        return
-    def names(text):
-        return [h[1:] for h in _headings(text)]
-    if names(merged) != [h for part in parts for h in names(part)]:
+    expected: set[int] = set()
+    merged = ""
+    for part in parts:
+        first = len(f"{merged}x".splitlines()) - 1  # the line this part starts on
+        expected.update(first + i for i in _code_blocks(part)[0])
+        merged += part
+    inside, broken = _code_blocks(merged)
+    already_broken = _code_blocks(existing)[1]
+    if already_broken is not None and inside != expected:
         raise ValueError(
-            f"{name} already has a code block that never closes: line {broken + 1} "
-            f"({existing.splitlines()[broken].strip()}). With this change it would hide "
-            f"headings, so nothing was saved. Fix that block first: read the whole file, "
-            f"add the missing closing line, and save it with update_context."
+            f"{name} already has a code block that never closes, or that another one opens "
+            f"in: line {already_broken + 1} ({existing.splitlines()[already_broken].strip()}). "
+            f"It would pair up with the new text and could hide headings, so nothing was "
+            f"saved. Fix that block first: read the whole file, add the missing closing "
+            f"line, and save it with update_context."
+        )
+    if already_broken is None and (inside != expected or broken is not None):
+        raise ValueError(
+            f"With this separator, content would join onto the last line of {name} and "
+            f"break a code block. Nothing was saved. Use a separator that starts with a "
+            f"line break."
         )
 
 
-def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = False) -> None:
-    """Raise if replacing `old` with `new` removes more than a client may have meant to."""
-    if allowed:
-        return
+def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = False) -> str:
+    """
+    Raise if replacing `old` with `new` removes more than a client may have meant to.
+
+    Returns a note for the reply that names the headings removed, or "" if none were.
+    """
     def names(text):
         return Counter(_slug(h) or h for _, _, h in _headings(text))
-    gone = list((names(old) - names(new)).elements())
+    gone = ", ".join((names(old) - names(new)).elements())
+    if allowed:
+        return f". Removed headings: {gone}." if gone else ""
     if gone:
-        problem = f"This would remove these headings and the text under them: {', '.join(gone)}."
+        problem = f"This would remove these headings and the text under them: {gone}."
     elif whole_file and len(new) * 10 < len(old) * 7:
         problem = f"This would shrink the file from {len(old)} to {len(new)} characters."
     else:
-        return
+        return ""
     raise ValueError(
         f"{problem} Nothing was saved. If something was left out or cut off, send the full "
-        f"text. If you mean to remove it, or to rename a heading, send allow_removal=true."
+        f"text. If you mean to remove it or to rename a heading, or if it is only a # line in "
+        f"a code block that you are closing, send allow_removal=true."
     )
 
 
@@ -510,10 +529,10 @@ def update_context(
     if not text.strip():
         raise ValueError("content must be non-empty")
     _check_closed(text)
-    old_size = 0
+    old_size, removed = 0, ""
 
     def build(existing: str) -> str:
-        nonlocal old_size
+        nonlocal old_size, removed
         old_size = len(existing)
         if expected_version and on_top and on_top == _split_version(existing)[0]:
             # The file itself starts with this line, so it is the operator's own text.
@@ -522,13 +541,13 @@ def update_context(
         else:
             _check_version(name, expected_version, on_top, existing)
             new = text
-        _check_removal(existing, new, allow_removal, whole_file=True)
+        removed = _check_removal(existing, new, allow_removal, whole_file=True)
         return new
 
     saved = _save_if_unchanged(f"{name}.md", build)
     return (
         f"Updated {name}.md ({old_size} to {len(saved)} characters, "
-        f"version {_version(saved)})"
+        f"version {_version(saved)}){removed}"
     )
 
 
@@ -562,9 +581,8 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
     _check_closed(separator + content)
 
     def build(existing: str) -> str:
-        merged = existing.rstrip() + separator + content
-        _check_stray_fence(name, existing, merged, existing, separator + content)
-        return merged
+        _check_join(name, existing, existing.rstrip(), separator + content)
+        return existing.rstrip() + separator + content
 
     _save_if_unchanged(f"{name}.md", build)
     return f"Appended {len(content)} chars to {name}.md"
@@ -605,7 +623,8 @@ def update_subsection(
         allow_removal: Set to true only if you mean to remove or rename a heading under
             this one. Otherwise leaving one out is refused.
 
-    Inter-section spacing is normalized to a single blank line and line endings to LF.
+    Inter-section spacing is normalized to a single blank line. Line endings in the rest of
+    the file become LF; content keeps its own.
     """
     on_top, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
@@ -616,10 +635,10 @@ def update_subsection(
         raise ValueError("content must be non-empty")
     _check_closed(content)
     new_block = content.strip("\n")
-    old_size, version = 0, ""
+    old_size, version, removed = 0, "", ""
 
     def build(existing: str) -> str:
-        nonlocal old_size, version
+        nonlocal old_size, version, removed
         start, end, level, text = _locate_section(
             existing, heading, exact_only=True, require_unique=True
         )
@@ -651,12 +670,13 @@ def update_subsection(
             raise
         old = _slice_section(existing, heading)
         old_size = len(old)
-        _check_removal(old, new_block, allow_removal)
+        removed = _check_removal(old, new_block, allow_removal)
         lines = existing.splitlines()
         before = "\n".join(lines[:start]).rstrip("\n")
         after = "\n".join(lines[end:]).lstrip("\n")
-        merged = "\n\n".join(p for p in (before, new_block, after) if p).rstrip("\n") + "\n"
-        _check_stray_fence(name, existing, merged, before, new_block, after)
+        parts = [f"{p}\n\n" for p in (before, new_block, after) if p]
+        _check_join(name, existing, *parts)
+        merged = "".join(parts).rstrip("\n") + "\n"
         # Worked out before the save, so nothing can fail between saving and replying.
         version = _version(_slice_section(merged, heading))
         return merged
@@ -664,7 +684,7 @@ def update_subsection(
     _save_if_unchanged(f"{name}.md", build)
     return (
         f"Replaced {name}#{_slug(heading)} ({old_size} to {len(new_block.strip())} "
-        f"characters, version {version})"
+        f"characters, version {version}){removed}"
     )
 
 
@@ -673,16 +693,53 @@ def _refuse_unknown_settings(*tools) -> None:
     Make write tools refuse arguments they don't have.
 
     FastMCP ignores them without a word, so a call with dry_run=true would write for real.
+    It has no option for this, so each tool gets a stricter copy of its argument model.
     """
     for fn in tools:
         tool = mcp._tool_manager.get_tool(fn.__name__)
         args = tool.fn_metadata.arg_model
-        args.model_config["extra"] = "forbid"
-        args.model_rebuild(force=True)
-        tool.parameters = args.model_json_schema(by_alias=True)
+
+        class Strict(args, extra="forbid", hide_input_in_errors=True, title=args.__name__):
+            @model_validator(mode="before")
+            @classmethod
+            def refuse_unknown(cls, data):
+                unknown = [key for key in data if key not in cls.model_fields]
+                if unknown:
+                    raise ValueError(
+                        f"Unknown setting: {', '.join(unknown)}. Nothing was saved. This "
+                        f"tool has only {', '.join(cls.model_fields)}. There is no dry run."
+                    )
+                return data
+
+        tool.fn_metadata.arg_model = Strict
+        tool.parameters = Strict.model_json_schema(by_alias=True)
 
 
-_refuse_unknown_settings(update_context, append_to_context, update_subsection)
+def _check_unknown_settings_are_refused(*tools) -> None:
+    """
+    Stop the server from starting if a write tool would ignore an unknown argument.
+
+    An upgrade of FastMCP could bypass the models above without an error. The file name in
+    these calls doesn't exist either, so they can't reach S3.
+    """
+    for fn in tools:
+        tool = mcp._tool_manager.get_tool(fn.__name__)
+        call = dict.fromkeys(tool.parameters["required"], "no-such-file")
+        try:
+            # In a thread of its own, because asyncio.run clears the caller's event loop.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(
+                    asyncio.run, mcp.call_tool(fn.__name__, call | {"no_such_setting": True})
+                ).result()
+        except Exception as e:
+            if "no_such_setting" in str(e):
+                continue
+        raise RuntimeError(f"{fn.__name__} does not refuse unknown arguments")
+
+
+_WRITE_TOOLS = (update_context, append_to_context, update_subsection)
+_refuse_unknown_settings(*_WRITE_TOOLS)
+_check_unknown_settings_are_refused(*_WRITE_TOOLS)
 
 
 async def _reject_get_sse(scope, receive, send):
