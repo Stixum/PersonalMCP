@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -45,7 +45,7 @@ mcp = FastMCP("personal-context", stateless_http=True, transport_security=Transp
 # boto3's defaults (60s timeouts, 5 tries) let one stuck call outlast the Lambda. See
 # _SAVE_DEADLINE before changing these.
 s3_client = boto3.client("s3", config=Config(
-    connect_timeout=2, read_timeout=4, retries={"mode": "standard", "total_max_attempts": 2},
+    connect_timeout=2, read_timeout=3, retries={"mode": "standard", "total_max_attempts": 2},
 ))
 
 
@@ -89,10 +89,12 @@ def _fetch(key: str) -> str:
     return content
 
 
-# No S3 call in a save starts later than this many seconds in. With the client's own
-# limits above, the last one ends inside Lambda's 30s timeout, so the caller always gets
-# a message saying what happened to the save.
-_SAVE_DEADLINE = 15
+# No S3 call in a save starts later than this many seconds in. A call that gets stuck
+# after that still ends inside Lambda's 30s timeout (18s at worst with the limits above),
+# so the caller gets a message saying what happened to the save. Not covered, because the
+# limits count per step: a reply that trickles in, and several S3 addresses in a row that
+# don't answer.
+_SAVE_DEADLINE = 8
 
 
 def _save_if_unchanged(key: str, build) -> str:
@@ -126,28 +128,26 @@ def _save_if_unchanged(key: str, build) -> str:
             merged = build(current)
             if time.monotonic() > deadline:
                 break
+            pending_before, pending = pending, (merged, etag)
             try:
                 s3_client.put_object(
                     Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
                 )
-            except BotoCoreError as e:  # timeout or dropped connection
-                raise unsure from e
             except ClientError as e:
                 meta = e.response.get("ResponseMetadata", {})
                 status = meta.get("HTTPStatusCode", 0)
-                if status >= 500:
-                    raise unsure from e
+                # Only a 4xx on the one and only try is a clear "not saved". If boto3
+                # re-sent the save by itself, its earlier try may have been saved, or
+                # may still be on its way, whatever the last one was told.
+                if 400 <= status < 500 and not meta.get("RetryAttempts"):
+                    pending = pending_before
                 if status not in (409, 412):
                     raise
-                if meta.get("RetryAttempts"):
-                    # boto3 re-sent this by itself, so the clash may be with its own
-                    # earlier try, already saved or still on its way.
-                    pending = (merged, etag)
             else:
                 _cache.pop(key, None)
                 return merged
-    except (BotoCoreError, ClientError) as e:
-        if pending:
+    except Exception as e:
+        if pending and e is not unsure:
             raise unsure from e
         raise
     if pending:
@@ -391,20 +391,24 @@ def update_context(name: str, content: str, expected_version: str = "") -> str:
         expected_version: Required. The version from the first line of that read, or
             the one returned by your last write to this file.
     """
-    on_top, content = _split_version(content)
+    on_top, text = _split_version(content)
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
-    if not content.strip():
+    if not text.strip():
         raise ValueError("content must be non-empty")
 
     def build(existing: str) -> str:
+        if expected_version and on_top and on_top == _split_version(existing)[0]:
+            # The file itself starts with this line, so it is the operator's own text.
+            _check_version(name, expected_version, "", existing)
+            return content
         _check_version(name, expected_version, on_top, existing)
-        return content
+        return text
 
-    _save_if_unchanged(f"{name}.md", build)
-    return f"Updated {name}.md (version {_version(content)})"
+    saved = _save_if_unchanged(f"{name}.md", build)
+    return f"Updated {name}.md (version {_version(saved)})"
 
 
 @mcp.tool()
@@ -423,7 +427,9 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
         separator: String inserted between existing content and the appended
             content. Defaults to a blank line ("\\n\\n").
     """
-    _, content = _split_version(content)
+    on_top, text = _split_version(content)
+    if on_top in (_version(text), _version(text.strip())):
+        content = text  # copied from a read; any other such line is the operator's text
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"

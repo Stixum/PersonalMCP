@@ -9,6 +9,7 @@ import hashlib
 import io
 import os
 import re
+import ssl
 import threading
 from unittest.mock import patch
 
@@ -205,6 +206,38 @@ def test_version_line_counts_after_blank_lines(s3):
     assert s3.text() == START + "more\n"
 
 
+@pytest.mark.parametrize("ending", ["\r\n", "  \n", "\t\r\n"])
+def test_version_line_counts_with_other_line_endings(s3, ending):
+    line, _, text = server.get_personal_context(NAME).partition("\n")
+    server.update_context(NAME, line + ending + text + "more\n")
+    assert s3.text() == START + "more\n"
+
+
+OWN = "<!-- version: 1a2b3c4d5e6f -->\n"
+
+
+def test_file_that_starts_with_its_own_version_line_saves_with_expected_version(s3):
+    """The documented way: the version goes in expected_version, the read's line comes off."""
+    s3.files[KEY] = (OWN + START).encode()
+    version, text = read(NAME)
+    result = server.update_context(NAME, text + "more\n", expected_version=version)
+    assert s3.text() == OWN + START + "more\n"
+    assert read(NAME)[0] in result
+
+
+def test_own_version_line_does_not_hide_an_old_copy(s3):
+    s3.files[KEY] = (OWN + START).encode()
+    version, text = read(NAME)
+    old = server.get_personal_context(NAME)
+    other_edit(s3, "green", "yellow")()
+    now = s3.text()
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, text + "more\n", expected_version=version)
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, old + "more\n", expected_version=read(NAME)[0])
+    assert s3.text() == now
+
+
 def test_the_version_of_the_text_being_sent_is_not_enough(s3):
     """It proves nothing about having seen the text that is stored."""
     new = "# Rules\n\nnew\n"
@@ -293,6 +326,13 @@ def test_identical_overlapping_appends_are_both_kept(s3):
     s3.before_put = [lambda: server.append_to_context(NAME, "same")]
     server.append_to_context(NAME, "same")
     assert s3.text().count("same") == 2
+
+
+def test_append_drops_only_a_version_line_that_came_from_a_read(s3):
+    server.append_to_context(NAME, OWN + "my own notes")
+    assert s3.text().endswith(OWN + "my own notes")
+    server.append_to_context(NAME, server.get_personal_context(f"{NAME}#apples") + "\n")
+    assert s3.text().endswith("my own notes\n\n## Apples\n\nred\n")
 
 
 def test_many_writers_at_once_lose_nothing(s3):
@@ -422,17 +462,50 @@ def test_a_denied_save_after_a_possible_save_says_it_is_unsure(s3):
         server.append_to_context(NAME, "mine")
 
 
+@pytest.mark.parametrize("code, status", [
+    ("RequestTimeout", 400), ("AccessDenied", 403), ("TooManyRequests", 429),
+])
+def test_an_error_on_boto3s_own_second_try_says_it_is_unsure(s3, code, status):
+    """Try 1 saved and its reply was lost. What try 2 answers says nothing about that."""
+    def go():
+        s3.files[KEY] = (START.rstrip() + "\n\nmine").encode()
+        raise _error(code, status, retries=1)
+    s3.before_put = [go]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+@pytest.mark.parametrize("error", [
+    ssl.SSLError("broken"), UnicodeDecodeError("utf-8", b"x", 0, 1, "broken"),
+])
+def test_even_an_odd_error_after_a_possible_save_says_it_is_unsure(s3, error):
+    def then_reads_fail():
+        def broken(**_):
+            raise error
+        s3.get_object = broken
+        _clash_after_resend()
+    s3.before_put = [then_reads_fail]
+    with pytest.raises(ValueError, match="may or may not") as e:
+        server.append_to_context(NAME, "mine")
+    assert e.value.__cause__ is error
+
+
 # --- time limits ----------------------------------------------------------------
 
 LAMBDA_TIMEOUT = 30  # docs/setup.md
 
 
-def test_one_slow_call_fits_inside_the_lambda_timeout():
-    """Every try timing out, plus the longest wait between tries, after the last start."""
+def test_one_stuck_call_fits_inside_the_lambda_timeout():
+    """The last call starts at the deadline, then every step of every try gets stuck."""
     c = server.s3_client.meta.config
+    assert c.retries["mode"] == "standard"  # legacy retries more, and waits longer
     tries = c.retries["total_max_attempts"]
-    worst_call = tries * (c.connect_timeout + c.read_timeout) + sum(2**i for i in range(tries - 1))
-    assert server._SAVE_DEADLINE + worst_call < LAMBDA_TIMEOUT
+    waits = sum(2**i for i in range(tries - 1))
+    connect = 2 * c.connect_timeout  # TCP, then TLS
+    get = tries * (connect + c.read_timeout) + waits + c.read_timeout  # then the body
+    put = tries * (connect + 1 + c.read_timeout) + waits  # 1s: botocore's 100 Continue
+    spare = 3  # Lambda's and the MCP layer's own work
+    assert server._SAVE_DEADLINE + max(get, put) + spare <= LAMBDA_TIMEOUT
 
 
 @pytest.mark.parametrize("clash, message", [
