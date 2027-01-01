@@ -46,6 +46,14 @@ PORTFOLIO_FILES = [
     "current-projects",
 ]
 
+# The most characters each file should have. A save that goes over still works, and its reply
+# says so. Rules add up over time, so those two get more room, but stay short enough to read
+# whole (see _LONGEST_ANSWER).
+SIZE_BUDGETS = dict.fromkeys(PORTFOLIO_FILES, 20_000) | {
+    "operational-rules": 45_000,
+    "ai-assistant-instructions": 45_000,
+}
+
 # Sent to every client when it connects. Claude Code shows it at the start of each session,
 # before any tool is loaded, and cuts it at 4,096 characters. This repo is public: generic
 # words only.
@@ -532,6 +540,16 @@ def _note_shared(old: str, new: str) -> str:
     ) if shared else ""
 
 
+def _note_size(name: str, saved: str) -> str:
+    """Return a note for the reply if the saved file is over its size budget."""
+    size, budget = len(saved), SIZE_BUDGETS[name]
+    return (
+        f". {name}.md is {size:,} characters, over its budget of {budget:,}. The save worked. "
+        f"Tell the user, and offer to trim the file: move old detail to their own notes and "
+        f"keep every rule. Don't trim it without their yes"
+    ) if size > budget else ""
+
+
 def _summary(content: str) -> str:
     """First non-blank, non-heading, non-quote line, trimmed to one sentence-ish line."""
     for line in _lines(content):
@@ -829,7 +847,7 @@ def update_context(
     saved = _save_if_unchanged(f"{name}.md", build)
     return (
         f"Updated {name}.md ({old_size} to {len(saved)} characters, "
-        f"version {_version(saved)}){notes}"
+        f"version {_version(saved)}){notes}{_note_size(name, saved)}"
     )
 
 
@@ -876,8 +894,8 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
         note = _note_shared(kept, merged)
         return merged
 
-    _save_if_unchanged(f"{name}.md", build)
-    return f"Appended {len(content)} chars to {name}.md{note}"
+    saved = _save_if_unchanged(f"{name}.md", build)
+    return f"Appended {len(content)} chars to {name}.md{note}{_note_size(name, saved)}"
 
 
 @mcp.tool(annotations=_REPLACES)
@@ -983,10 +1001,10 @@ def update_subsection(
         notes = _note_shared(existing, merged) + removed
         return merged
 
-    _save_if_unchanged(f"{name}.md", build)
+    saved = _save_if_unchanged(f"{name}.md", build)
     return (
         f"Replaced {name}#{_slug(heading)} ({old_size} to {new_size} characters, "
-        f"version {version}){notes}"
+        f"version {version}){notes}{_note_size(name, saved)}"
     )
 
 
