@@ -13,6 +13,13 @@ The tools carry the standard MCP hints, so an app can tell them apart:
 `get_personal_context` only reads, `append_to_context` only adds, and the other two replace
 text.
 
+The server also sends short instructions when an app connects: what this context is, when to
+read it, and when to skip it. Claude Code puts them in front of the model at the start of a
+session, before it loads any tool, and
+[cuts them at 4,096 characters](https://code.claude.com/docs/en/mcp#for-mcp-server-authors).
+They are `INSTRUCTIONS` in `server.py`. An app reads them, and the tool list, when it
+connects. A session that is open during a deploy keeps the old ones until it is restarted.
+
 ---
 
 ## Addressing
@@ -40,12 +47,13 @@ gets just that child.
 
 Three modes.
 
-**No argument — the index.** Returns `identity` in full, plus for every other file: its
-size, a one-line summary, and every addressable heading slug, nested by level. It does
-*not* return the portfolio; that's the point. Start here, then pull what the task needs.
+**No argument — the index.** Returns `identity` in full and the rule for starting a session,
+plus for every other file: its size, the day it was last saved, a one-line summary, and every
+addressable heading slug, nested by level. It does *not* return the portfolio; that's the
+point. Start here, then pull what the task needs.
 
 ```
-### operational-rules  (29.0K chars)
+### operational-rules  (29.0K chars, last saved 2026-05-14)
 Rules that shape how the operator works across projects. The Global Principles…
 Subsections:
   - operational-rules#global-principles
@@ -55,6 +63,15 @@ Subsections:
 
 All ten files are fetched concurrently to build it. A file that is empty or can't be read is
 listed as such, with the reason, and the rest of the index still works.
+
+- **The start rule** is the text under the heading "At the start of every session" in
+  `ai-assistant-instructions`, at any level and with or without a number in front. Keep it
+  short: a longer one is cut at 2,000 characters, with a pointer to the rest. If the heading
+  is missing, doubled, or has no text, or the file can't be read, the index says so.
+- **The date** is the day (UTC) of the file's last save, as S3 gives it with that same read. If
+  S3 gives none, it says `save date unknown`. Saving the same text again also changes the date.
+- **`read this one by heading`** marks a file whose whole text would be over 50,000 characters.
+  Claude Code puts an answer that long in a file instead of the chat.
 
 The summary line is the first non-blank line that isn't a heading, blockquote, rule, or
 table row — so the first sentence of each file is load-bearing. Open files with a plain

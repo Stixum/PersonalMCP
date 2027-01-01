@@ -121,6 +121,25 @@ Writes pop their own key. The index path fetches all ten keys through a
 
 ---
 
+## Logs
+
+Each tool call writes one line:
+
+```
+tool_call tool=get_personal_context file=current-projects size=5120 result=ok
+```
+
+`file` is one of the ten names, `index`, or `unknown`. `size` is the length in characters of the
+text that was read, or that the client sent to be saved. `result` is `ok` or the kind of error,
+such as `no-heading`, `old-version`, `bad-setting`, or `s3-SlowDown`. This line never holds
+headings, content, error messages, or anything else the client sent, because they can be
+personal. If writing it fails, the call goes on as if nothing happened.
+
+The `mcp` library also writes warnings of its own, and those can hold what a client sent: the
+name of a tool that doesn't exist, or parts of a request with the wrong shape.
+
+---
+
 ## Cold start
 
 Three choices, in order of impact:

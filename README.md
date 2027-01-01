@@ -23,9 +23,9 @@ by any MCP client you authorize. Correct it once, everywhere gets it.
 
 ## What makes it work
 
-- **Index by default.** A no-argument read returns a manifest — sizes, one-line
-  summaries, and addressable heading slugs — not the whole portfolio. Clients pull only
-  what a task needs.
+- **Index by default.** A no-argument read returns a manifest — your rule for starting a
+  session, sizes, save dates, one-line summaries, and addressable heading slugs — not the
+  whole portfolio. Clients pull only what a task needs.
 - **Heading-addressed reads and writes.** `get_personal_context("operational-rules#deployment")`
   returns one subsection; `update_subsection(...)` rewrites exactly that slice in place.
   No read-regenerate-rewrite of a 20KB file to fix one rule.

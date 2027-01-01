@@ -262,6 +262,10 @@ Rituals. Where `operational-rules.md` says "never do X," this says "**when** Z h
 ## 7. Capture new patterns into personal context
 ```
 
+Rule 1 is special: the index shows the text under "At the start of every session" to every
+client that asks for it, so keep that heading and keep the text short. (See
+[tools.md](tools.md).)
+
 Each ritual needs a **trigger** (concrete and recognizable), **steps** (ordered), and
 **failure modes** (what breaks when it's skipped).
 
