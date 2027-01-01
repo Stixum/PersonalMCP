@@ -153,11 +153,33 @@ def test_old_text_sent_with_a_fresh_version_is_refused(s3):
     assert s3.text() == START.replace("green", "yellow")
 
 
-def test_version_lines_anywhere_in_the_content_are_not_saved(s3):
-    version, _ = read(NAME)
-    parts = [server.get_personal_context(f"{NAME}#{h}") for h in ("apples", "pears")]
-    server.update_context(NAME, "# Rules\n\n" + "\n\n".join(parts) + "\n", version)
-    assert s3.text() == "# Rules\n\n## Apples\n\nred\n\n## Pears\n\ngreen\n"
+EXAMPLE = "```\n<!-- version: 1a2b3c4d5e6f -->\n```\n\n  <!-- version: 1a2b3c4d5e6f -->\n\nend"
+
+
+def test_whole_file_write_keeps_a_version_line_in_the_body(s3):
+    """Only the line on top is ours. One further down is the operator's own text."""
+    text = f"# Rules\n\n{EXAMPLE}\n"
+    server.update_context(NAME, f"<!-- version: {read(NAME)[0]} -->\n{text}")
+    assert s3.text() == text
+
+
+def test_heading_write_keeps_a_version_line_in_the_body(s3):
+    block = f"## Apples\n\n{EXAMPLE}"
+    server.update_subsection(NAME, "apples", block, read(f"{NAME}#apples")[0])
+    assert read(f"{NAME}#apples")[1] == block
+
+
+def test_append_keeps_a_version_line_in_the_body(s3):
+    server.append_to_context(NAME, f"## Plums\n\n{EXAMPLE}")
+    assert s3.text().endswith(f"## Plums\n\n{EXAMPLE}")
+
+
+def test_file_that_starts_with_its_own_version_line_round_trips(s3):
+    """A read puts our line above the file's own, and only ours comes off again."""
+    text = f"<!-- version: 1a2b3c4d5e6f -->\n{START}"
+    s3.files[KEY] = text.encode()
+    server.update_context(NAME, server.get_personal_context(NAME) + "more\n")
+    assert s3.text() == text + "more\n"
 
 
 def test_other_comments_that_mention_a_version_are_kept(s3):

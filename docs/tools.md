@@ -74,7 +74,7 @@ Reading a file or a subsection returns one extra line at the top:
 <!-- version: 1a2b3c4d5e6f -->
 ```
 
-It is a fingerprint of the text below it, and it is never stored in the file. The two
+It is a fingerprint of the text below it, and it is not part of the file. The two
 writes that replace text, `update_subsection` and `update_context`, need it back as
 `expected_version`. If the text has changed since that read, the write raises and saves
 nothing. Read again, redo the change on the new text, and send the new version.
@@ -83,8 +83,10 @@ nothing. Read again, redo the change on the new text, and send the new version.
   elsewhere in the file don't get in the way.
 - Each of those writes returns the new version, so a second edit needs no second read.
 - A client whose tool list predates `expected_version` can leave the version line at the
-  top of `content` instead. Writes strip these lines before saving, and a version line
-  left on top is checked too, since old text sent with a fresh version is still old text.
+  top of `content` instead. Writes take that one line off before saving. It is checked
+  too, since old text sent with a fresh version is still old text.
+- A version line anywhere below the first line is saved as ordinary text. When building
+  content from several reads, leave their version lines out.
 
 ---
 

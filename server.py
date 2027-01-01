@@ -139,10 +139,8 @@ def _save_if_unchanged(key: str, build) -> str:
 
 
 # Reads start with this line. Writes that replace text must send the version back, which
-# proves the client saw the text it is replacing. It is never stored in the files.
-_VERSION_LINE_RE = re.compile(
-    r"^[ \t]*<!-- version: ([0-9a-f]{12}) -->[ \t]*(?:\r?\n|\Z)", re.MULTILINE
-)
+# proves the client saw the text it is replacing. It is taken off before saving.
+_VERSION_LINE_RE = re.compile(r"\s*<!-- version: ([0-9a-f]{12}) -->[ \t]*(?:\r?\n|\Z)")
 
 
 def _version(text: str) -> str:
@@ -154,9 +152,13 @@ def _with_version(text: str) -> str:
 
 
 def _split_version(content: str) -> tuple[str, str]:
-    """Return (version on the first line or "", content without any version lines)."""
-    top = _VERSION_LINE_RE.match(content.lstrip())
-    return top.group(1) if top else "", _VERSION_LINE_RE.sub("", content)
+    """
+    Return (version on the first line or "", content without that line).
+
+    Only the line on top comes from a read. One further down is the operator's own text.
+    """
+    top = _VERSION_LINE_RE.match(content)
+    return (top.group(1), content[top.end():]) if top else ("", content)
 
 
 def _check_version(address: str, expected: str, on_top: str, *current: str) -> None:
