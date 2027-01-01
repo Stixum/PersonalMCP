@@ -183,30 +183,34 @@ echo "  version ${VERSION} is Active"
 
 # Remember where the alias pointed before the swap — that is the rollback target
 # the prune step below keeps.
+not_moved() {
+  echo "✗ $1 Alias '${ALIAS_NAME}' was not moved, so the live version is unchanged." >&2
+  exit 1
+}
 PREV_VERSION=$(aws lambda get-alias \
   --function-name "${FUNCTION_NAME}" --name "${ALIAS_NAME}" \
-  --query 'FunctionVersion' --output text)
+  --query 'FunctionVersion' --output text) || not_moved "Could not read the live version."
 URL=$(aws lambda get-function-url-config \
   --function-name "${FUNCTION_NAME}" --qualifier "${ALIAS_NAME}" \
-  --query 'FunctionUrl' --output text)
+  --query 'FunctionUrl' --output text) || not_moved "Could not read the Function URL."
 
 url_status() {
   curl -s -o /dev/null -w '%{http_code}' -X POST "${URL}mcp" \
     -H 'Content-Type: application/json' -d '{}' --max-time 10 || true
 }
 
-# If the live version is already broken, as after a deploy whose URL check failed, the
-# last good version is an older one. Then it is no rollback target, and nothing is pruned.
+# If the live version doesn't answer, it may be broken by an earlier deploy whose URL check
+# failed. The last good version may then be an older one, so nothing is pruned.
 echo "→ Checking the version that is live now (v${PREV_VERSION})..."
 PREV_OK=0
 for i in 1 2 3; do
-  CODE=$(url_status)
-  if [ "${CODE}" = "401" ]; then
+  PREV_CODE=$(url_status)
+  if [ "${PREV_CODE}" = "401" ]; then
     echo "  ✓ answers"
     PREV_OK=1
     break
   fi
-  echo "  attempt ${i}: HTTP ${CODE}"
+  echo "  attempt ${i}: HTTP ${PREV_CODE}"
   sleep 5
 done
 
@@ -241,8 +245,8 @@ done
 # existing version (no code change), keep the highest version below it instead.
 # Skipped when the URL check above did not pass — the old version is the rollback.
 if [ "${LIVE_OK}" = "1" ] && [ "${PREV_OK}" = "0" ]; then
-  echo "→ Keeping all old versions: v${PREV_VERSION} was not answering before this deploy, so the"
-  echo "  last good one is older. The next deploy prunes them if v${VERSION} still answers."
+  echo "→ Keeping all old versions: v${PREV_VERSION} did not answer before this deploy, so the"
+  echo "  last good one may be older. The next deploy prunes them if v${VERSION} still answers."
 elif [ "${LIVE_OK}" = "1" ]; then
   KEEP="${VERSION} ${PREV_VERSION} $(aws lambda list-aliases \
     --function-name "${FUNCTION_NAME}" \
@@ -271,8 +275,13 @@ else
     OLDER=$(aws lambda list-versions-by-function --function-name "${FUNCTION_NAME}" \
       --query 'Versions[?Version!=`$LATEST`].Version' --output text | tr '\t' '\n' \
       | sort -n | awk -v v="${PREV_VERSION}" '$1 < v' | tr '\n' ' ') || OLDER="unknown"
-    echo "  v${PREV_VERSION} was not answering before this deploy either. No versions were pruned." >&2
-    echo "  Roll back to the last one that worked. Older versions: ${OLDER}" >&2
+    OLDER="${OLDER% }"
+    echo "  v${PREV_VERSION} did not answer before this deploy either (last try: HTTP ${PREV_CODE})." >&2
+    echo "  No versions were pruned." >&2
+    if [ "${PREV_VERSION}" != "${VERSION}" ]; then
+      echo "  If that was this machine's network, roll back to v${PREV_VERSION}. If not:" >&2
+    fi
+    echo "  Roll back to an older one that worked: ${OLDER:-none}" >&2
   fi
   echo "  aws lambda update-alias --function-name ${FUNCTION_NAME} --name ${ALIAS_NAME} --function-version ${ROLLBACK}" >&2
   exit 1
