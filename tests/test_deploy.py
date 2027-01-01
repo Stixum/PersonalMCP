@@ -417,4 +417,4 @@ def test_the_way_back_is_not_a_version_that_was_already_broken(run_deploy):
     assert "v6 was not answering before this deploy either" in result.stderr
     assert "--function-version 6" not in result.stderr
     assert "--function-version <version>" in result.stderr
-    assert "4 5" in result.stderr
+    assert "Older versions: 4 5 \n" in result.stderr
