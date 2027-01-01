@@ -126,11 +126,11 @@ pull request and on `main`. It also builds the package and starts it. Then deplo
 ```
 
 Requires `AWS_PROFILE` to be set. The script first checks that the folder has no uncommitted
-changes and is at the same commit as `main` on GitHub, and stops if not. Then it builds an arm64 zip, updates `$LATEST`,
-publishes a version, waits for it to be `Active`, re-points `live`, and then polls the URL
-until it returns 401 — proof the new version is serving. It exits non-zero if the version
-never becomes `Active` (`live` isn't moved) or the URL check fails (it prints the rollback
-command).
+changes and is at the same commit as `main` on GitHub, and stops if not. Then it builds an
+arm64 zip from that commit, updates `$LATEST`, publishes a version, waits for it to be
+`Active`, re-points `live`, and then polls the URL until it returns 401. It exits non-zero if
+the version never becomes `Active` (`live` isn't moved) or the URL check fails (it prints the
+rollback command).
 
 The 401 can't show that the new version reaches S3, so finish with one signed-in read from
 an MCP client. `./deploy.sh --build-only` builds `function.zip` and touches nothing else.
