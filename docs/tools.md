@@ -18,7 +18,7 @@ read it, and when to skip it. Claude Code puts them in front of the model at the
 session, before it loads any tool, and
 [cuts them at 4,096 characters](https://code.claude.com/docs/en/mcp#for-mcp-server-authors).
 They are `INSTRUCTIONS` in `server.py`. An app reads them, and the tool list, when it
-connects, so reopen it after a deploy that changes either.
+connects. A session that is open during a deploy keeps the old ones until it is restarted.
 
 ---
 
@@ -66,7 +66,7 @@ listed as such, with the reason, and the rest of the index still works.
 
 - **The start rule** is the text under the heading "At the start of every session" in
   `ai-assistant-instructions`, at any level and with or without a number in front. Keep it
-  short: only the first 2,000 characters are shown, with a pointer to the rest. If the heading
+  short: a longer one is cut at 2,000 characters, with a pointer to the rest. If the heading
   is missing, doubled, or has no text, or the file can't be read, the index says so.
 - **The date** is the day (UTC) of the file's last save, as S3 gives it with that same read. If
   S3 gives none, it says `save date unknown`. Saving the same text again also changes the date.
@@ -78,10 +78,6 @@ table row — so the first sentence of each file is load-bearing. Open files wit
 descriptive sentence rather than a bullet.
 
 The other two modes start with a version line, described under [Versions](#versions).
-
-Reads answer with plain text only. The three writes also send their short reply as structured
-output, because an app that still has an older tool list may reject an answer without it. After
-a save, that would look like a failure.
 
 **`section="<name>"`** — the whole file.
 

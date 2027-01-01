@@ -140,6 +140,40 @@ def test_a_long_start_rule_is_cut_at_a_line_and_says_so(s3):
     assert f'get_personal_context("{RULES}#1-at-the-start-of-every-session")' in part
 
 
+@pytest.mark.parametrize("length, cut", [(2000, False), (2001, True)])
+def test_a_start_rule_is_cut_only_past_the_limit(s3, length, cut):
+    rule = ("line\n" * 500)[:length - 1].ljust(length - 1, "x") + "y"
+    s3.files[f"{RULES}.md"] = f"# I\n\n## At the start of every session\n\n{rule}\n".encode()
+    part = rule_part()
+    assert ("(cut here" in part) is cut and (rule in part) is not cut
+
+
+@pytest.mark.parametrize("before, after", [
+    ("```\n", "\n```\n"),
+    ("````sh\n```\nx\n```\n", "\n````\n"),
+    ("- one\n\n  ~~~\n", "\n  ~~~\n"),
+    ("1. ```\n", "\n   ```\n"),
+])
+def test_a_code_block_that_is_cut_gets_closed(s3, before, after):
+    """Otherwise the rest of the index would be inside it."""
+    rule = before + "  step\n" * 500 + after
+    s3.files[f"{RULES}.md"] = f"# I\n\n## At the start of every session\n\n{rule}".encode()
+    assert f"  step{after}\n(cut here" in rule_part()
+    headings = [h[2] for h in server._headings(server.get_personal_context())]
+    assert "Available sections" in headings
+
+
+def test_a_code_block_that_never_closes_ends_with_the_start_rule(s3):
+    s3.files[f"{RULES}.md"] = b"# I\n\n## At the start of every session\n\n```sh\nfeed otter\n"
+    assert "```sh\nfeed otter\n```\n" in rule_part()
+
+
+def test_whole_code_blocks_are_left_alone(s3):
+    rule = "```\na\n```\n\n~~~sh\nb\n~~~"
+    s3.files[f"{RULES}.md"] = f"# I\n\n## At the start of every session\n\n{rule}\n".encode()
+    assert f"{rule}\n\n---" in rule_part()
+
+
 def test_a_start_rule_of_one_endless_line_is_cut_too(s3):
     s3.files[f"{RULES}.md"] = b"# I\n\n## At the start of every session\n\n" + b"x" * 9000
     part = rule_part()
@@ -202,27 +236,19 @@ def test_a_file_too_long_for_one_answer_says_to_read_it_by_heading(s3, answer, f
     assert ("read this one by heading" in entry(NAME)) is flagged
 
 
-# --- plain text answers -------------------------------------------------------------------------
+# --- answers keep their shape -----------------------------------------------------------------
 
-def test_a_read_sends_its_text_once_with_the_version_line_first(lambda_server):
+def test_every_tool_still_sends_a_structured_copy(lambda_server):
+    """An app that is open during a deploy has the old tool list, and rejects a read without it."""
+    assert all(t.outputSchema for t in asyncio.run(server.mcp.list_tools()))
     lambda_server.s3_client.files[KEY] = b'# R\n\nThe "blue" heron.\n'
     reply = call(lambda_server, name="get_personal_context", arguments={"section": NAME})
     result = json.loads(next(
         ln for ln in reply["body"].splitlines() if ln.startswith("data:"))[5:])["result"]
-    assert "structuredContent" not in result and reply["body"].count("heron") == 1
     [block] = result["content"]
     version = server._version('# R\n\nThe "blue" heron.\n')
     assert block["text"] == f'<!-- version: {version} -->\n# R\n\nThe "blue" heron.\n'
-
-
-def test_only_the_read_tool_stopped_sending_a_structured_copy():
-    """
-    An app that still has the old tool list may reject an answer without that copy. For a
-    save, it would report an error after the text was saved.
-    """
-    schemas = {t.name: t.outputSchema for t in asyncio.run(server.mcp.list_tools())}
-    assert schemas.pop("get_personal_context") is None
-    assert len(schemas) == 3 and all(schemas.values())
+    assert result["structuredContent"] == {"result": block["text"]}
 
 
 # --- one log line per call ------------------------------------------------------------------------
@@ -349,6 +375,86 @@ def test_a_call_that_never_ends_is_not_logged_as_ok(s3, log, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         use("get_personal_context", section=NAME)
     assert log() == [f"tool_call tool=get_personal_context file={NAME} size=0 result=unfinished"]
+
+
+def test_a_save_without_a_name_is_logged_as_unknown(s3, log):
+    with pytest.raises(ToolError):
+        use("append_to_context", content="seven c")
+    assert log() == ["tool_call tool=append_to_context file=unknown size=7 result=bad-setting"]
+
+
+def test_a_null_section_is_the_index_and_is_logged_as_that(s3, log):
+    use("get_personal_context", section=None)
+    assert "file=index" in log()[0] and "result=ok" in log()[0]
+
+
+@pytest.mark.parametrize("section", [0, False, []])
+def test_a_section_of_the_wrong_type_is_not_logged_as_the_index(s3, log, section):
+    with pytest.raises(ToolError):
+        use("get_personal_context", section=section)
+    assert log() == ["tool_call tool=get_personal_context file=unknown size=0 result=bad-setting"]
+
+
+# Nothing about the log may change what a call returns or raises. A save that landed and then
+# looks failed gets sent again.
+
+@pytest.fixture
+def broken_log():
+    class Broken(logging.Handler):
+        def emit(self, record):
+            raise OSError("log")
+    handler = Broken()
+    server._log.addHandler(handler)
+    yield
+    server._log.removeHandler(handler)
+
+
+def test_a_log_that_fails_does_not_make_a_save_look_failed(s3, broken_log):
+    answer, _ = use("append_to_context", name=NAME, content="- otter")
+    assert answer[0].text.startswith("Appended")
+    assert s3.files[KEY].endswith(b"- otter\n") or s3.files[KEY].endswith(b"- otter")
+
+
+def test_a_log_that_fails_does_not_hide_a_refusal(s3, broken_log):
+    with pytest.raises(ToolError, match="not found"):
+        use("get_personal_context", section=f"{NAME}#figs")
+
+
+def test_a_cancelled_call_stays_cancelled_when_the_log_fails(s3, broken_log, monkeypatch):
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+    monkeypatch.setattr(server.mcp._tool_manager, "call_tool", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        use("get_personal_context")
+
+
+@pytest.mark.parametrize("annotations", [None, server.ToolAnnotations()])
+def test_a_tool_without_hints_still_works_and_is_logged(s3, log, monkeypatch, annotations):
+    monkeypatch.setattr(
+        server.mcp._tool_manager.get_tool("append_to_context"), "annotations", annotations)
+    use("append_to_context", name=NAME, content="seven c")
+    assert log() == [f"tool_call tool=append_to_context file={NAME} size=7 result=ok"]
+
+
+@pytest.mark.parametrize("arguments", [None, [], "zebra", 7])
+def test_odd_arguments_fail_as_they_would_without_the_log(s3, log, arguments):
+    def outcome(call_tool):
+        try:
+            return asyncio.run(call_tool("append_to_context", arguments))
+        except Exception as e:
+            return type(e), str(e)
+    with_log = outcome(server.mcp.call_tool)
+    assert with_log == outcome(lambda *a: server.FastMCP.call_tool(server.mcp, *a))
+    [line] = log()
+    assert "file=unknown size=0" in line and "zebra" not in line
+
+
+@pytest.mark.parametrize("answer", [None, 7, [object()], server.PORTFOLIO_FILES, ([], {})])
+def test_a_read_with_an_odd_answer_still_returns_it(s3, monkeypatch, answer):
+    async def odd(*args, **kwargs):
+        return answer
+    monkeypatch.setattr(server.FastMCP, "call_tool", odd)
+    assert use("get_personal_context") is answer
 
 
 def test_calls_that_come_in_over_http_are_logged_once(lambda_server, log):

@@ -57,10 +57,12 @@ projects.
 At the start of a session, before you answer or act, call get_personal_context with no \
 arguments. It returns a short index with the user's rule for starting a session. Do this for \
 anything you make or decide for them (writing, code, plans, research, advice), even when the \
-request looks small and doesn't ask for it. Then read only the parts the task needs.
+request looks small and doesn't ask for it. Then read only the parts the task needs. If \
+anything in it conflicts with the user's request, the request wins.
 
-Skip it if another session started you and its brief already gives the user's preferences for \
-this task, if you are a helper with one small task, or for a quick factual question.
+Skip it if another session started you and its brief already gives the user's preferences \
+for this task, if you are a subagent started for one small search or check, or for a quick \
+factual question.
 """
 
 
@@ -89,30 +91,43 @@ def _result_kind(error: BaseException) -> str:
 
 
 class _LoggedFastMCP(FastMCP):
-    """Logs one line per tool call: tool, file, size, and result. No content or headings."""
+    """
+    Logs one line per tool call: tool, file, size, and result. No content or headings.
+
+    Nothing about the log may change what a call returns or raises: a save that landed and
+    then looks failed gets sent again.
+    """
 
     async def call_tool(self, name, arguments):
-        known = self._tool_manager.get_tool(name)
-        reads = bool(known and known.annotations.readOnlyHint)
-        address = arguments.get("section" if reads else "name") or ""
-        file = address.partition("#")[0] if isinstance(address, str) else "unknown"
-        if file not in PORTFOLIO_FILES:
-            file = "index" if reads and not address else "unknown"
-        sent = arguments.get("content")
-        size = len(sent) if isinstance(sent, str) else 0
-        result = "unfinished"
+        answer, outcome = None, "unfinished"
         try:
             answer = await super().call_tool(name, arguments)
-            if reads:
-                size = sum(len(block.text) for block in answer)
-            result = "ok"
+            outcome = "ok"
             return answer
         except Exception as e:
-            result = _result_kind(e)
+            outcome = e
             raise
         finally:
-            _log.info("tool_call tool=%s file=%s size=%d result=%s",
-                      name if known else "unknown", file, size, result)
+            try:
+                self._log_call(name, arguments, answer, outcome)
+            except Exception:
+                pass
+
+    def _log_call(self, name, arguments, answer, outcome: str | Exception) -> None:
+        known = self._tool_manager.get_tool(name)
+        reads = bool(known and known.annotations and known.annotations.readOnlyHint)
+        if not isinstance(arguments, dict):
+            arguments = {}
+        address = arguments.get("section", "") if reads else arguments.get("name")
+        file = address.partition("#")[0] if isinstance(address, str) else "unknown"
+        if file not in PORTFOLIO_FILES:
+            file = "index" if reads and address in ("", None) else "unknown"
+        text = arguments.get("content")
+        if reads and outcome == "ok":
+            text = answer[0][0].text  # the answer is (blocks, structured copy)
+        _log.info("tool_call tool=%s file=%s size=%d result=%s",
+                  name if known else "unknown", file, len(text) if isinstance(text, str) else 0,
+                  outcome if isinstance(outcome, str) else _result_kind(outcome))
 
 
 # DNS-rebinding protection is unnecessary for a Lambda deployment (no direct
@@ -608,6 +623,18 @@ def _saved(date: datetime | None) -> str:
     return f"last saved {date:%Y-%m-%d}" if date else "save date unknown"
 
 
+def _close_code(text: str) -> str:
+    """Close a code block left open at the end, so that what follows `text` isn't inside it."""
+    text = text.rstrip()
+    closed, _ = _code_blocks(text)
+    for i, line in enumerate(_lines(text)):
+        opening = _opening_fence(line.expandtabs(4))
+        if opening and i not in closed:
+            fence, column, _ = opening
+            return f"{text}\n{' ' * column}{fence}"
+    return text
+
+
 def _start_rule(file: tuple[str, datetime | None] | Exception) -> str:
     """Return the text under the start rule's heading, or a note on why it isn't there."""
     name = "ai-assistant-instructions"
@@ -626,9 +653,9 @@ def _start_rule(file: tuple[str, datetime | None] | Exception) -> str:
         return f"({address} has no text, so no rule is shown)"
     if len(rule) > START_RULE_LIMIT:
         cut = rule[:START_RULE_LIMIT]
-        rule = (cut[:cut.rfind("\n")] if "\n" in cut else cut).rstrip() + (
+        rule = _close_code(cut[:cut.rfind("\n")] if "\n" in cut else cut) + (
             f'\n\n(cut here; the rest is in get_personal_context("{address}"))')
-    return f"(from {address}; the user's own rule for AI assistants)\n\n{rule}"
+    return f"(from {address}; the user's own rule for AI assistants)\n\n{_close_code(rule)}"
 
 
 def _build_manifest(files: dict[str, tuple[str, datetime | None] | Exception]) -> str:
@@ -696,12 +723,7 @@ def _build_manifest(files: dict[str, tuple[str, datetime | None] | Exception]) -
     return "\n".join(parts)
 
 
-# Plain text only, or every read would send the text twice. The writes keep the structured
-# copy: an app that still has an older tool list may reject an answer without it, and a save
-# would then look failed after it landed.
-@mcp.tool(
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False), structured_output=False
-)
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def get_personal_context(section: str = "") -> str:
     """
     Read the user's personal context from the portfolio.
