@@ -185,6 +185,21 @@ def test_get_personal_context_uses_etag_cache_on_second_call(mock_env, mock_s3_b
         assert second_call_kwargs.get("IfNoneMatch") == '"abc"'
 
 
+@pytest.mark.parametrize("code, status", [
+    ("AccessDenied", 403), ("NoSuchKey", 404), ("SlowDown", 503), ("InternalError", 500),
+])
+def test_an_s3_error_is_not_answered_from_the_cache(mock_env, mock_s3_body, code, status):
+    """Only a 304 means the cached copy is still right."""
+    import server
+    with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
+        mock_s3.get_object.return_value = {"Body": mock_s3_body, "ETag": '"abc"'}
+        server.get_personal_context("identity")
+        mock_s3.get_object.side_effect = ClientError(
+            {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "GetObject")
+        with pytest.raises(ClientError, match=code):
+            server.get_personal_context("identity")
+
+
 def test_update_context_invalidates_cache(mock_env, mock_s3_body):
     """After update_context, the cached copy must be evicted so the next read fetches fresh."""
     import server
@@ -234,6 +249,16 @@ def test_get_personal_context_no_arg_returns_manifest(mock_env):
         assert "Never log secrets." not in result
 
 
+def test_the_index_lists_every_file(mock_env):
+    import server
+    with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
+        mock_s3.get_object.side_effect = _section_fixture({"identity.md": b"# Me\n\nall of it"})
+        index = server.get_personal_context()
+    assert "all of it" in index
+    for name in server.PORTFOLIO_FILES:
+        assert name == "identity" or f"### {name} " in index
+
+
 def test_get_personal_context_heading_slice(mock_env):
     """section#heading returns only that subsection, sliced at the next same-level heading."""
     body = MagicMock()
@@ -255,6 +280,23 @@ def test_get_personal_context_heading_slice(mock_env):
         # Stops before the next ## heading.
         assert "Never log secrets." not in result
         assert "Intro." not in result
+
+
+def test_a_section_ends_at_the_next_heading_of_its_level_or_higher(mock_env):
+    text = (
+        b"# T\n\n## A\n\na\n\n### A1\n\na1\n\n#### Deep\n\nd\n\n"
+        b"### A2\n\na2\n\n## B\n\nb\n\n# U\n\nu\n"
+    )
+    with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
+        mock_s3.get_object.side_effect = _section_fixture({"identity.md": text})
+        from server import get_personal_context
+        def read(heading):
+            return get_personal_context(f"identity#{heading}").split("\n", 1)[1]
+        assert read("a") == text.decode()[5:text.index(b"## B")].strip()
+        assert read("a1") == "### A1\n\na1\n\n#### Deep\n\nd"
+        assert read("a2") == "### A2\n\na2"
+        assert read("deep") == "#### Deep\n\nd"
+        assert read("b") == "## B\n\nb"
 
 
 def test_get_personal_context_unknown_heading_lists_available(mock_env):
@@ -391,6 +433,16 @@ def test_update_subsection_rejects_content_missing_heading(mock_env):
         from server import update_subsection
         with pytest.raises(ValueError, match="must begin with the heading"):
             update_subsection("operational-rules", "deployment", "Just body, no heading.")
+        mock_s3.put_object.assert_not_called()
+
+
+def test_update_subsection_rejects_another_heading(mock_env):
+    """Same level, other name: the old heading would be gone and its address with it."""
+    with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
+        mock_s3.get_object.side_effect = _section_fixture({"identity.md": b"# T\n\n## A\n\na\n"})
+        from server import update_subsection
+        with pytest.raises(ValueError, match="must begin with the heading"):
+            update_subsection("identity", "a", "## B\n\na", _version(b"# T\n\n## A\n\na\n"))
         mock_s3.put_object.assert_not_called()
 
 

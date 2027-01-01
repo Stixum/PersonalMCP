@@ -40,6 +40,32 @@ async def test_wrong_token_returns_401(protected_app):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("token", [
+    "c", "correct", "correct-toke", "correct-token2", "Correct-Token", "correct-token,", "",
+])
+async def test_nearly_right_token_returns_401(protected_app, token):
+    """All of the token must match, and nothing may follow it."""
+    with patch.dict(os.environ, {"MCP_BEARER_TOKEN": "correct-token"}):
+        async with AsyncClient(
+            transport=ASGITransport(app=protected_app), base_url="http://test"
+        ) as client:
+            response = await client.get("/", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_token_is_compared_in_constant_time(protected_app):
+    with patch.dict(os.environ, {"MCP_BEARER_TOKEN": "correct-token"}), \
+         patch("auth.hmac.compare_digest", return_value=False) as compare:
+        async with AsyncClient(
+            transport=ASGITransport(app=protected_app), base_url="http://test"
+        ) as client:
+            response = await client.get("/", headers={"Authorization": "Bearer correct-token"})
+    assert response.status_code == 401
+    compare.assert_called_once_with(b"correct-token", b"correct-token")
+
+
+@pytest.mark.asyncio
 async def test_correct_token_passes_through(protected_app):
     with patch.dict(os.environ, {"MCP_BEARER_TOKEN": "correct-token"}):
         async with AsyncClient(

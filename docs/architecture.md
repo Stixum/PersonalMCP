@@ -135,8 +135,12 @@ Three choices, in order of impact:
 The SnapStart constraint drives the whole deploy sequence:
 
 ```
-build zip → update $LATEST → publish version N → wait for N to be Active → point alias live → N
+check git → build zip → update $LATEST → publish version N → wait for N to be Active → point alias live → N
 ```
+
+Only `main` as it is on GitHub can be deployed: the script stops if the folder has
+uncommitted changes or is at another commit, and it puts the commit in the version's
+description.
 
 If version N doesn't reach `Active` (it fails, or times out after about 5 minutes), the script
 exits non-zero with the reason and leaves the alias alone, so the live version is unchanged.
@@ -146,8 +150,9 @@ so **the URL keeps serving the previous snapshot** until the alias moves. Always
 via [`deploy.sh`](../deploy.sh), never with a bare `update-function-code`.
 
 `deploy.sh` then polls the live URL with an unauthenticated POST until it gets a 401 —
-proof that the new version's auth middleware is serving, since alias routing takes 10–15
-seconds to propagate. A 504 during that window means it's still routing to a container
+a sign that the alias points at a working auth middleware. The old version answers 401 too,
+and alias routing takes 10–15 seconds to propagate, so the last step is one signed-in read
+by hand. A 504 during that window means it's still routing to a container
 that isn't up yet. If it never gets a 401, the script exits non-zero, prunes nothing and
 prints the command to roll back. The alias has already moved at that point, so a failed
 check means the bad version may be live until you run it.
@@ -177,5 +182,10 @@ python -m pytest tests/ -v
 Tests over the tool surface, auth, and the deploy script: cache hit/invalidation, index construction,
 heading slicing, and every `update_subsection` guard (exact-match-only, ambiguity,
 heading mismatch, wrong level, spacing normalization, round-trip idempotence).
-`test_lost_edits.py` runs overlapping and out-of-date writes against an in-memory S3. S3 is
-mocked; there's no live-AWS integration test.
+`test_lost_edits.py` runs overlapping and out-of-date writes against an in-memory S3, and
+`test_handler.py` calls the Lambda entry point. S3 is mocked; there's no live-AWS
+integration test.
+
+GitHub runs them on every pull request and on `main`, on the pinned package versions and on
+arm64. It then builds the zip with `deploy.sh --build-only` and starts it with only `boto3`
+next to it (`tests/start_package.py`), which catches a file or package missing from the zip.

@@ -114,21 +114,26 @@ while the pinned versions fail:
 
 ```bash
 python3.13 -m venv .venv-pinned
-.venv-pinned/bin/pip install -r requirements.txt -r requirements-dev.txt boto3
+.venv-pinned/bin/pip install -r requirements.txt -r requirements-dev.txt
 .venv-pinned/bin/python -m pytest tests/
 ```
 
-`boto3` isn't pinned because Lambda supplies its own. Then deploy:
+`boto3` isn't pinned because Lambda supplies its own. GitHub runs the same tests on every
+pull request and on `main`. It also builds the package and starts it. Then deploy:
 
 ```bash
 ./deploy.sh
 ```
 
-Requires `AWS_PROFILE` to be set. The script builds an arm64 zip, updates `$LATEST`,
-publishes a version, waits for it to be `Active`, re-points `live`, and then polls the URL
-until it returns 401 — proof the new version is serving. It exits non-zero if the version
-never becomes `Active` (`live` isn't moved) or the URL check fails (it prints the rollback
-command).
+Requires `AWS_PROFILE` to be set. The script first checks that the folder has no uncommitted
+changes and is at the same commit as `main` on GitHub, and stops if not. Then it builds an
+arm64 zip from that commit, updates `$LATEST`, publishes a version, waits for it to be
+`Active`, re-points `live`, and then polls the URL until it returns 401. It exits non-zero if
+the version never becomes `Active` (`live` isn't moved) or the URL check fails (it prints the
+rollback command).
+
+The 401 can't show that the new version reaches S3, so finish with one signed-in read from
+an MCP client. `./deploy.sh --build-only` builds `function.zip` and touches nothing else.
 
 **Never run `aws lambda update-function-code` on its own.** It changes `$LATEST` only; the
 URL targets the alias, so the deploy appears to succeed while the old version keeps

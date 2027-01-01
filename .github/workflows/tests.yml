@@ -1,0 +1,41 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    # Same processor and Python as the Lambda, so the package that ships can be started here.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the package versions that ship
+        run: pip install -r requirements.txt -r requirements-dev.txt && pip check
+      - name: Run the tests
+        run: python -m pytest tests/
+      - name: Build the package the way deploy.sh does
+        run: ./deploy.sh --build-only
+      - name: Start the package with nothing but boto3 next to it, as on Lambda
+        run: |
+          unzip -q function.zip -d "$RUNNER_TEMP/task"
+          python -m venv "$RUNNER_TEMP/lambda"
+          "$RUNNER_TEMP/lambda/bin/pip" install --quiet boto3
+          "$RUNNER_TEMP/lambda/bin/python" -I tests/start_package.py "$RUNNER_TEMP/task"
