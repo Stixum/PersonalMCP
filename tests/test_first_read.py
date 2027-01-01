@@ -80,6 +80,12 @@ def test_a_client_gets_the_instructions_when_it_connects(lambda_server):
     assert options.instructions == server.INSTRUCTIONS
 
 
+def test_the_instructions_do_not_rank_a_request_above_the_users_rules():
+    """A session started by another session would read its brief as the request."""
+    for word in ("conflict", "wins", "comes first", "override"):
+        assert word not in server.INSTRUCTIONS
+
+
 def test_the_instructions_name_the_first_call_and_fit_every_client():
     """Claude Code cuts instructions at 4,096 characters."""
     assert "get_personal_context" in server.INSTRUCTIONS
@@ -152,7 +158,6 @@ def test_a_start_rule_is_cut_only_past_the_limit(s3, length, cut):
     ("```\n", "\n```\n"),
     ("````sh\n```\nx\n```\n", "\n````\n"),
     ("- one\n\n  ~~~\n", "\n  ~~~\n"),
-    ("1. ```\n", "\n   ```\n"),
 ])
 def test_a_code_block_that_is_cut_gets_closed(s3, before, after):
     """Otherwise the rest of the index would be inside it."""
@@ -161,6 +166,23 @@ def test_a_code_block_that_is_cut_gets_closed(s3, before, after):
     assert f"  step{after}\n(cut here" in rule_part()
     headings = [h[2] for h in server._headings(server.get_personal_context())]
     assert "Available sections" in headings
+
+
+@pytest.mark.parametrize("opening", ["1. ```", "- ```sh", "  - ~~~"])
+def test_a_code_block_that_opens_on_a_list_line_is_not_closed(s3, opening):
+    """
+    It ends with the list. With loosely indented text the list has ended already, and a
+    closing line would open a new block around the rest of the index.
+    """
+    rule = f"Do this:\n\n{opening}\n" + "  step\n" * 500
+    s3.files[f"{RULES}.md"] = f"# I\n\n## At the start of every session\n\n{rule}".encode()
+    assert "  step\n\n(cut here" in rule_part()
+
+
+def test_an_open_block_after_one_on_a_list_line_is_closed(s3):
+    s3.files[f"{RULES}.md"] = (
+        b"# I\n\n## At the start of every session\n\n- ```\n  a\n\nThen:\n\n~~~\nfeed otter\n")
+    assert "~~~\nfeed otter\n~~~\n" in rule_part()
 
 
 def test_a_code_block_that_never_closes_ends_with_the_start_rule(s3):

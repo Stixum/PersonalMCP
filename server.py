@@ -57,8 +57,7 @@ projects.
 At the start of a session, before you answer or act, call get_personal_context with no \
 arguments. It returns a short index with the user's rule for starting a session. Do this for \
 anything you make or decide for them (writing, code, plans, research, advice), even when the \
-request looks small and doesn't ask for it. Then read only the parts the task needs. If \
-anything in it conflicts with the user's request, the request wins.
+request looks small and doesn't ask for it. Then read only the parts the task needs.
 
 Skip it if another session started you and its brief already gives the user's preferences \
 for this task, if you are a subagent started for one small search or check, or for a quick \
@@ -624,12 +623,17 @@ def _saved(date: datetime | None) -> str:
 
 
 def _close_code(text: str) -> str:
-    """Close a code block left open at the end, so that what follows `text` isn't inside it."""
+    """
+    Close a code block left open at the end, so that what follows `text` isn't inside it.
+
+    A block that opens on a list line ("- ```") is left alone: it ends with the list, and a
+    closing line could open a new block instead.
+    """
     text = text.rstrip()
     closed, _ = _code_blocks(text)
     for i, line in enumerate(_lines(text)):
         opening = _opening_fence(line.expandtabs(4))
-        if opening and i not in closed:
+        if opening and i not in closed and line.lstrip().startswith(opening[0]):
             fence, column, _ = opening
             return f"{text}\n{' ' * column}{fence}"
     return text
