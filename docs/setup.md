@@ -52,7 +52,7 @@ sync](#keeping-local-copies-in-sync).
 - **Runtime:** Python 3.13
 - **Architecture:** arm64
 - **Handler:** `server.handler`
-- **Memory:** 512 MB is comfortable; it's a network-bound workload
+- **Memory:** 256 MB is enough; it's a network-bound workload
 - **Timeout:** 30s. The limits on S3 calls in `server.py` assume it, so don't lower it
 - **SnapStart:** `PublishedVersions`
 - **Execution role:** `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::<bucket>/*`, plus

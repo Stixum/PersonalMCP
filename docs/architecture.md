@@ -113,9 +113,8 @@ lives in the Python process, so it survives warm invocations and dies with the c
 
 Cached keys are re-fetched with `If-None-Match`. S3 returns 304 for unchanged objects
 (~5ms) instead of the body (~30ms) — so the steady state is a conditional request, not a
-blind trust of stale content. Correctness is preserved across containers, and multiple
-clients writing to the same bucket can't serve each other stale data for longer than one
-request.
+blind trust of stale content. Every read asks S3 first, so a write by any client shows up in
+the next read, whichever container answers it.
 
 Writes pop their own key. The index path fetches all ten keys through a
 `ThreadPoolExecutor` so the no-argument call is one round trip wide, not ten deep.
@@ -168,7 +167,6 @@ check means the bad version may be live until you run it.
 | Second request to a warm container fails | `mcp._session_manager` not reset |
 | Deploy "succeeds," behavior unchanged | `$LATEST` updated but alias not re-pointed |
 | 504 for ~15s right after deploy | Normal alias-routing propagation |
-| Stale content right after a write | Another warm container's ETag cache; resolves on its next conditional GET |
 
 ---
 

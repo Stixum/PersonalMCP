@@ -369,7 +369,7 @@ def test_the_check_runs_when_the_server_starts():
     env = os.environ | {"AWS_DEFAULT_REGION": "us-east-1"}
     result = subprocess.run(
         [sys.executable, "-c", code], env=env, timeout=60, capture_output=True, text=True)
-    assert "RuntimeError: update_context does not refuse unknown arguments" in result.stderr
+    assert "RuntimeError: get_personal_context does not refuse unknown arguments" in result.stderr
 
 
 def test_the_server_starts_inside_a_running_event_loop_and_leaves_it_alone():

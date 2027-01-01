@@ -9,6 +9,10 @@ Valid names: `identity`, `role-and-responsibilities`, `goals-and-priorities`,
 
 An unknown name raises with the valid list. Empty content is rejected on every write.
 
+The tools carry the standard MCP hints, so an app can tell them apart:
+`get_personal_context` only reads, `append_to_context` only adds, and the other two replace
+text.
+
 ---
 
 ## Addressing
@@ -49,7 +53,8 @@ Subsections:
     …
 ```
 
-All ten files are fetched concurrently to build it.
+All ten files are fetched concurrently to build it. A file that is empty or can't be read is
+listed as such, with the reason, and the rest of the index still works.
 
 The summary line is the first non-blank line that isn't a heading, blockquote, rule, or
 table row — so the first sentence of each file is load-bearing. Open files with a plain
@@ -61,8 +66,11 @@ The other two modes start with a version line, described under [Versions](#versi
 
 **`section="<name>#<heading>"`** — one subsection. Matching tries slug equality first,
 then falls back to a slug *substring* match, so `operational-rules#deploy` finds the
-deploy rule. A miss raises with the available slugs listed, which makes recovery a
-one-shot retry rather than a guess.
+deploy rule. If more than one heading fits, it raises and names them rather than guess. A
+miss raises with the available slugs listed, which makes recovery a one-shot retry.
+
+A heading with no Latin letters or digits is addressed by its own text, with hyphens for
+spaces: `## 日本語` is `#日本語`.
 
 ---
 
@@ -115,9 +123,13 @@ Each of these raises and saves nothing:
 - **Pairing up with an old stray fence.** If the file already has a block that never closes,
   new text with a code block could pair up with it and hide headings. The error gives the
   line to fix first.
-- **Gluing text onto a fence.** With a `separator` that has no line break,
-  `append_to_context` refuses text that would join the file's last line and break a block.
-- **A setting the tool doesn't have**, such as `dry_run`. There is no dry run.
+- **Gluing text onto a fence or a heading.** With a `separator` that has no line break,
+  `append_to_context` refuses text that would join the file's last line and break a block or
+  change a heading.
+- **A second heading with the same address**, when `update_subsection` would add one to the
+  section it replaces. Neither could be read or edited by its address afterwards.
+- **A setting the tool doesn't have**, such as `dry_run`. There is no dry run. The read tool
+  refuses these too.
 
 Not caught: text that loses less than 30% and no heading. `update_subsection` has no size
 check either, so its reply gives the old and new size. Look at it.
@@ -160,8 +172,8 @@ Five guards, all deliberate:
   [What a write refuses](#what-a-write-refuses).
 
 Inter-section spacing is normalized to one blank line, so repeated writes are idempotent
-rather than slowly accreting whitespace. Line endings in the rest of the file become LF. The
-text you send keeps its own.
+rather than slowly accreting whitespace. Line endings in `content` are changed to
+the ones the file uses.
 
 ---
 
@@ -200,8 +212,8 @@ invocations. Cached keys are re-fetched with `If-None-Match`; S3 answers unchang
 with a 304 (~5ms) instead of a body (~30ms).
 
 All three writes invalidate the key they touch, so a read-after-write in the same or a
-later invocation sees the new content. Verify with `get_personal_context` after any write —
-a different warm container may still be holding a stale copy briefly.
+later invocation sees the new content. So does one in any other warm container, because every
+read asks S3 first.
 
 ---
 
@@ -211,7 +223,7 @@ a different warm container may still be holding a stale copy briefly.
 |---|---|
 | Unknown section name | Raises, lists all ten valid names |
 | Unknown heading | Raises, lists every available slug in that file |
-| Ambiguous heading (writes) | Raises; suggests disambiguating or using `update_context` |
+| Heading that fits more than one | Raises; names them, or says to read the whole file |
 | Replacement heading mismatch | Raises; states the required level and text |
 | Empty content | Raises |
 | No `expected_version` on a replacing write | Raises; nothing saved |

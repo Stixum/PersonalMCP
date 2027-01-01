@@ -16,6 +16,7 @@ import os
 import random
 import re
 import time
+import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import boto3
@@ -23,6 +24,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 from pydantic import model_validator
 
 from auth import BearerAuthMiddleware
@@ -209,13 +211,38 @@ def _check_version(address: str, expected: str, on_top: str, *current: str) -> N
             )
 
 
+def _split_lines(text: str) -> list[str]:
+    """
+    Split into lines that keep their line ends, so joining them gives `text` back.
+
+    str.splitlines also splits at characters like U+2028, which Markdown does not.
+    """
+    return re.findall(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+", text)
+
+
+def _lines(text: str) -> list[str]:
+    return [line.rstrip("\r\n") for line in _split_lines(text)]
+
+
 # Matches ATX markdown headings ("## Heading"); group 1 = hashes, group 2 = text.
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(\S.*)$")
+
+
+def _heading(line: str) -> tuple[int, str] | None:
+    """Return (level, text) if the line is a heading."""
+    m = _HEADING_RE.match(line)
+    return (len(m[1]), m[2].rstrip()) if m else None
 
 
 def _slug(text: str) -> str:
-    """Lowercase, collapse non-alphanumerics to single hyphens (heading -> address)."""
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    """
+    Lowercase, collapse non-alphanumerics to single hyphens (heading -> address).
+
+    A heading with no Latin letters or digits keeps its own characters. They would all
+    share one empty address otherwise.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug or "-".join(unicodedata.normalize("NFC", text).lower().split())
 
 
 # First and last line of a fenced code block. The first may follow a list marker ("- ```").
@@ -240,7 +267,7 @@ def _code_blocks(content: str) -> tuple[set[int], int | None]:
     about the text after it. A block is also broken if another one seems to open inside it
     ("```sh"), which usually means its own closing line is missing.
     """
-    lines = [line.expandtabs(4) for line in content.splitlines()]
+    lines = [line.expandtabs(4) for line in _lines(content)]
     inside: set[int] = set()
     broken = None
     never_closes: list[tuple[str, int]] = []  # so a fence like it is not searched for again
@@ -274,10 +301,10 @@ def _headings(content: str) -> list[tuple[int, int, str]]:
     """Return (line_index, level, text) for each ATX heading outside code blocks, in order."""
     out = []
     code, _ = _code_blocks(content)
-    for i, line in enumerate(content.splitlines()):
-        m = _HEADING_RE.match(line)
-        if m and i not in code:
-            out.append((i, len(m.group(1)), m.group(2)))
+    for i, line in enumerate(_lines(content)):
+        found = _heading(line)
+        if found and i not in code:
+            out.append((i, *found))
     return out
 
 
@@ -287,7 +314,7 @@ def _check_closed(content: str) -> None:
     if broken is not None:
         raise ValueError(
             f"content has a code block that never closes, or that another one opens in: "
-            f"line {broken + 1} ({content.splitlines()[broken].strip()}). Nothing was "
+            f"line {broken + 1} ({_lines(content)[broken].strip()}). Nothing was "
             f"saved. If text was cut off, send all of it. If the closing line is missing, "
             f"add it. If the block is meant to hold ``` lines, put a longer fence (````) "
             f"around it."
@@ -305,7 +332,7 @@ def _check_join(name: str, existing: str, *parts: str) -> None:
     expected: set[int] = set()
     merged = ""
     for part in parts:
-        first = len(f"{merged}x".splitlines()) - 1  # the line this part starts on
+        first = len(_lines(f"{merged}x")) - 1  # the line this part starts on
         expected.update(first + i for i in _code_blocks(part)[0])
         merged += part
     inside, broken = _code_blocks(merged)
@@ -313,7 +340,7 @@ def _check_join(name: str, existing: str, *parts: str) -> None:
     if already_broken is not None and inside != expected:
         raise ValueError(
             f"{name} already has a code block that never closes, or that another one opens "
-            f"in: line {already_broken + 1} ({existing.splitlines()[already_broken].strip()}). "
+            f"in: line {already_broken + 1} ({_lines(existing)[already_broken].strip()}). "
             f"It would pair up with the new text and could hide headings, so nothing was "
             f"saved. Fix that block first: read the whole file, add the missing closing "
             f"line, and save it with update_context."
@@ -326,6 +353,20 @@ def _check_join(name: str, existing: str, *parts: str) -> None:
         )
 
 
+def _check_headings_kept(name: str, existing: str, content: str, merged: str) -> None:
+    """Raise if appending glued text onto a heading, which would change its address."""
+    def heads(text):
+        return [h[1:] for h in _headings(text)]
+    old, new, result = heads(existing), heads(content), heads(merged)
+    added = result[len(old):]
+    if result[:len(old)] != old or added[len(added) - len(new):] != new:
+        raise ValueError(
+            f"With this separator, content would join onto the last line of {name} and "
+            f"change a heading. Nothing was saved. Use a separator made of line breaks, "
+            f"like the default."
+        )
+
+
 def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = False) -> str:
     """
     Raise if replacing `old` with `new` removes more than a client may have meant to.
@@ -333,26 +374,30 @@ def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = Fals
     Returns a note for the reply that names the headings removed, or "" if none were.
     """
     def names(text):
-        return Counter(_slug(h) or h for _, _, h in _headings(text))
+        return Counter(_slug(h) for _, _, h in _headings(text))
     gone = ", ".join((names(old) - names(new)).elements())
     if allowed:
         return f". Removed headings: {gone}." if gone else ""
     if gone:
         problem = f"This would remove these headings and the text under them: {gone}."
+        meant = (
+            "If you mean to remove it or to rename a heading, or if it is only a # line in "
+            "a code block that you are closing"
+        )
     elif whole_file and len(new) * 10 < len(old) * 7:
         problem = f"This would shrink the file from {len(old)} to {len(new)} characters."
+        meant = "If you mean to remove it"
     else:
         return ""
     raise ValueError(
         f"{problem} Nothing was saved. If something was left out or cut off, send the full "
-        f"text. If you mean to remove it or to rename a heading, or if it is only a # line in "
-        f"a code block that you are closing, send allow_removal=true."
+        f"text. {meant}, send allow_removal=true."
     )
 
 
 def _summary(content: str) -> str:
     """First non-blank, non-heading, non-quote line, trimmed to one sentence-ish line."""
-    for line in content.splitlines():
+    for line in _lines(content):
         s = line.strip()
         if s and not s.startswith(("#", ">", "---", "|")):
             return s[:160] + ("…" if len(s) > 160 else "")
@@ -360,11 +405,7 @@ def _summary(content: str) -> str:
 
 
 def _locate_section(
-    content: str,
-    heading_query: str,
-    *,
-    exact_only: bool = False,
-    require_unique: bool = False,
+    content: str, heading_query: str, *, exact_only: bool = False
 ) -> tuple[int, int, int, str]:
     """
     Locate the subsection under the heading matching `heading_query`.
@@ -374,33 +415,32 @@ def _locate_section(
     or end-of-file.
 
     Matching is by slug equality first. With `exact_only=False` it falls back to a
-    slug-substring match (retrieval convenience). With `require_unique=True` a slug
-    that matches 2+ headings raises instead of guessing — destructive writes must not
-    silently pick one. Raises ValueError listing available slugs when nothing matches.
+    slug-substring match (retrieval convenience). Raises ValueError if 2+ headings match,
+    rather than guess, and lists the available slugs when nothing matches.
     """
     target = _slug(heading_query)
     heads = _headings(content)
-    exact = [h for h in heads if h[2] and _slug(h[2]) == target]
-    if exact:
-        if require_unique and len(exact) > 1:
-            raise ValueError(
-                f"Heading {heading_query!r} is ambiguous: {len(exact)} headings share "
-                f"slug {target!r}. Disambiguate, or use update_context for a full rewrite."
-            )
-        match = exact[0]
-    else:
-        match = None if exact_only else next(
-            (h for h in heads if target and target in _slug(h[2])), None
+    found = [h for h in heads if _slug(h[2]) == target]
+    if len(found) > 1:
+        raise ValueError(
+            f"Heading {heading_query!r} is ambiguous: {len(found)} headings share the "
+            f"address {target!r}. Read the whole file to see them all. To change one, or to "
+            f"give it a name of its own, use update_context."
         )
-        if match is None:
-            avail = ", ".join(_slug(h[2]) for h in heads) or "(no headings in this section)"
+    if not found and target and not exact_only:
+        found = [h for h in heads if target in _slug(h[2])]
+        if len(found) > 1:
             raise ValueError(
-                f"Heading {heading_query!r} not found. Available headings: {avail}"
+                f"Heading {heading_query!r} is ambiguous. It is part of "
+                f"{', '.join(_slug(h[2]) for h in found)}. Use the full address of one."
             )
-    start, level, text = match
+    if not found:
+        avail = ", ".join(_slug(h[2]) for h in heads) or "(no headings in this section)"
+        raise ValueError(f"Heading {heading_query!r} not found. Available headings: {avail}")
+    start, level, text = found[0]
     end = next(
         (i for (i, lvl, _) in heads if i > start and lvl <= level),
-        len(content.splitlines()),
+        len(_lines(content)),
     )
     return start, end, level, text
 
@@ -408,17 +448,33 @@ def _locate_section(
 def _slice_section(content: str, heading_query: str) -> str:
     """Return the subsection text under the heading matching `heading_query`."""
     start, end, _, _ = _locate_section(content, heading_query)
-    return "\n".join(content.splitlines()[start:end]).strip()
+    return "".join(_split_lines(content)[start:end]).strip()
 
 
-def _build_manifest(sections: dict[str, str]) -> str:
+def _try_fetch(name: str) -> str | Exception:
+    try:
+        return _fetch(f"{name}.md")
+    except Exception as e:
+        return e
+
+
+def _build_manifest(sections: dict[str, str | Exception]) -> str:
     """
     Build the lightweight index returned by a no-argument call.
 
     Includes `identity` in full (small and always relevant) plus, for every other
     section, its size, a one-line summary, and the addressable heading slugs. The
     caller uses this to pull only what a task needs instead of the whole portfolio.
+    A section that is an exception is listed as unreadable, with the reason.
     """
+    def problem(content):
+        if isinstance(content, Exception):
+            code = isinstance(content, ClientError) and content.response["Error"].get("Code")
+            return f"could not be read: {code or type(content).__name__}"
+        return "" if content.strip() else "empty"
+
+    identity = sections["identity"]
+    bad = problem(identity)
     parts = [
         "# Personal context — index",
         "",
@@ -429,7 +485,7 @@ def _build_manifest(sections: dict[str, str]) -> str:
         "",
         "---",
         "",
-        sections.get("identity", "").strip(),
+        f"(identity {'is empty' if bad == 'empty' else bad})" if bad else identity.strip(),
         "",
         "---",
         "",
@@ -438,7 +494,10 @@ def _build_manifest(sections: dict[str, str]) -> str:
     for name in PORTFOLIO_FILES:
         if name == "identity":
             continue
-        content = sections.get(name, "")
+        content = sections[name]
+        if problem(content):
+            parts += ["", f"### {name}  ({problem(content)})"]
+            continue
         size = len(content)
         size_str = f"{size / 1000:.1f}K chars" if size >= 1000 else f"{size} chars"
         parts.append("")
@@ -455,7 +514,7 @@ def _build_manifest(sections: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def get_personal_context(section: str = "") -> str:
     """
     Read the operator's personal context from the portfolio.
@@ -467,7 +526,8 @@ def get_personal_context(section: str = "") -> str:
         (It does NOT return the full portfolio; that is too large to load at once.)
       - section="<name>": returns that whole section.
       - section="<name>#<heading-slug>": returns just that subsection of the file
-        (slugs come from the index, e.g. "operational-rules#deployment").
+        (slugs come from the index, e.g. "operational-rules#deployment"). Part of a
+        slug also works if it fits only one heading.
 
     The last two start with a line like "<!-- version: 1a2b3c4d5e6f -->". It is not part
     of the file. Pass that version as expected_version when writing the same text back.
@@ -492,13 +552,18 @@ def get_personal_context(section: str = "") -> str:
             )
         return _with_version(_fetch(f"{section}.md"))
 
-    keys = [f"{name}.md" for name in PORTFOLIO_FILES]
-    with ThreadPoolExecutor(max_workers=len(keys)) as pool:
-        contents = list(pool.map(_fetch, keys))
+    with ThreadPoolExecutor(max_workers=len(PORTFOLIO_FILES)) as pool:
+        contents = list(pool.map(_try_fetch, PORTFOLIO_FILES))
+    if all(isinstance(content, Exception) for content in contents):
+        raise contents[0]
     return _build_manifest(dict(zip(PORTFOLIO_FILES, contents)))
 
 
-@mcp.tool()
+_REPLACES = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+_ADDS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+
+
+@mcp.tool(annotations=_REPLACES)
 def update_context(
     name: str, content: str, expected_version: str = "", allow_removal: bool = False
 ) -> str:
@@ -551,7 +616,7 @@ def update_context(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ADDS)
 def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
     """
     Append content to an existing portfolio context file in S3.
@@ -565,7 +630,7 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
         name: Section name without .md extension (see update_context for the list).
         content: Markdown content to append.
         separator: String inserted between existing content and the appended
-            content. Defaults to a blank line ("\\n\\n").
+            content. Defaults to a blank line ("\\n\\n"). Not used if the file is empty.
     """
     on_top, text = _split_version(content)
     lf = text.replace("\r\n", "\n").strip()
@@ -581,14 +646,19 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
     _check_closed(separator + content)
 
     def build(existing: str) -> str:
-        _check_join(name, existing, existing.rstrip(), separator + content)
-        return existing.rstrip() + separator + content
+        kept = existing.rstrip()
+        if not kept:
+            return content
+        _check_join(name, existing, kept, separator + content)
+        merged = kept + separator + content
+        _check_headings_kept(name, kept, content, merged)
+        return merged
 
     _save_if_unchanged(f"{name}.md", build)
     return f"Appended {len(content)} chars to {name}.md"
 
 
-@mcp.tool()
+@mcp.tool(annotations=_REPLACES)
 def update_subsection(
     name: str, heading: str, content: str, expected_version: str = "",
     allow_removal: bool = False,
@@ -623,8 +693,8 @@ def update_subsection(
         allow_removal: Set to true only if you mean to remove or rename a heading under
             this one. Otherwise leaving one out is refused.
 
-    Inter-section spacing is normalized to a single blank line. Line endings in the rest of
-    the file become LF; content keeps its own.
+    Inter-section spacing is normalized to a single blank line. Line endings in content are
+    changed to the ones the file uses.
     """
     on_top, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
@@ -634,21 +704,26 @@ def update_subsection(
     if not content.strip():
         raise ValueError("content must be non-empty")
     _check_closed(content)
-    new_block = content.strip("\n")
-    old_size, version, removed = 0, "", ""
+    old_size, new_size, version, removed = 0, 0, "", ""
 
     def build(existing: str) -> str:
-        nonlocal old_size, version, removed
-        start, end, level, text = _locate_section(
-            existing, heading, exact_only=True, require_unique=True
-        )
-        first = next((ln for ln in new_block.splitlines() if ln.strip()), "")
-        m = _HEADING_RE.match(first)
-        if not m or len(m.group(1)) != level or _slug(m.group(2)) != _slug(text):
+        nonlocal old_size, new_size, version, removed
+        start, end, level, text = _locate_section(existing, heading, exact_only=True)
+        newline = "\r\n" if existing.count("\r\n") * 2 > existing.count("\n") else "\n"
+        new_block = re.sub(r"\r?\n", newline, content).strip("\r\n")
+        first = next((ln for ln in _lines(new_block) if ln.strip()), "")
+        found = _heading(first)
+        if not found or found[0] != level or _slug(found[1]) != _slug(text):
             raise ValueError(
                 f"Replacement for {name}#{_slug(text)} must begin with the heading "
                 f"{'#' * level} {text!r} (matching level and slug); got {first!r}. "
                 f"Use update_context to rename or restructure."
+            )
+        if sum(_slug(h) == _slug(text) for _, _, h in _headings(new_block)) > 1:
+            raise ValueError(
+                f"content has more than one heading with the address {_slug(text)!r}, so "
+                f"none of them could be read or edited by it. Nothing was saved. Give the "
+                f"others another name."
             )
         adds_heading = sum(lvl <= level for (_, lvl, _) in _headings(new_block)) > 1
         try:
@@ -669,47 +744,50 @@ def update_subsection(
                 ) from e
             raise
         old = _slice_section(existing, heading)
-        old_size = len(old)
+        old_size, new_size = len(old), len(new_block.strip())
         removed = _check_removal(old, new_block, allow_removal)
-        lines = existing.splitlines()
-        before = "\n".join(lines[:start]).rstrip("\n")
-        after = "\n".join(lines[end:]).lstrip("\n")
-        parts = [f"{p}\n\n" for p in (before, new_block, after) if p]
+        lines = _split_lines(existing)
+        before = "".join(lines[:start]).rstrip("\r\n")
+        after = "".join(lines[end:]).strip("\r\n")
+        parts = [p + newline * 2 for p in (before, new_block, after) if p]
         _check_join(name, existing, *parts)
-        merged = "".join(parts).rstrip("\n") + "\n"
+        merged = "".join(parts).rstrip("\r\n") + newline
         # Worked out before the save, so nothing can fail between saving and replying.
         version = _version(_slice_section(merged, heading))
         return merged
 
     _save_if_unchanged(f"{name}.md", build)
     return (
-        f"Replaced {name}#{_slug(heading)} ({old_size} to {len(new_block.strip())} "
-        f"characters, version {version}){removed}"
+        f"Replaced {name}#{_slug(heading)} ({old_size} to {new_size} characters, "
+        f"version {version}){removed}"
     )
 
 
 def _refuse_unknown_settings(*tools) -> None:
     """
-    Make write tools refuse arguments they don't have.
+    Make tools refuse arguments they don't have, and use the default for a null.
 
-    FastMCP ignores them without a word, so a call with dry_run=true would write for real.
+    FastMCP ignores them without a word, so a call with dry_run=true would write for real,
+    and a read with heading="x" would return the whole file.
     It has no option for this, so each tool gets a stricter copy of its argument model.
     """
     for fn in tools:
         tool = mcp._tool_manager.get_tool(fn.__name__)
         args = tool.fn_metadata.arg_model
+        reads = tool.annotations.readOnlyHint
+        saved, no_dry_run = ("", "") if reads else (" Nothing was saved.", " There is no dry run.")
 
         class Strict(args, extra="forbid", hide_input_in_errors=True, title=args.__name__):
             @model_validator(mode="before")
             @classmethod
-            def refuse_unknown(cls, data):
+            def refuse_unknown(cls, data, saved=saved, no_dry_run=no_dry_run):
                 unknown = [key for key in data if key not in cls.model_fields]
                 if unknown:
                     raise ValueError(
-                        f"Unknown setting: {', '.join(unknown)}. Nothing was saved. This "
-                        f"tool has only {', '.join(cls.model_fields)}. There is no dry run."
+                        f"Unknown setting: {', '.join(unknown)}.{saved} This tool has only "
+                        f"{', '.join(cls.model_fields)}.{no_dry_run}"
                     )
-                return data
+                return {key: value for key, value in data.items() if value is not None}
 
         tool.fn_metadata.arg_model = Strict
         tool.parameters = Strict.model_json_schema(by_alias=True)
@@ -717,14 +795,15 @@ def _refuse_unknown_settings(*tools) -> None:
 
 def _check_unknown_settings_are_refused(*tools) -> None:
     """
-    Stop the server from starting if a write tool would ignore an unknown argument.
+    Stop the server from starting if a tool would ignore an unknown argument.
 
     An upgrade of FastMCP could bypass the models above without an error. The file name in
     these calls doesn't exist either, so they can't reach S3.
     """
     for fn in tools:
         tool = mcp._tool_manager.get_tool(fn.__name__)
-        call = dict.fromkeys(tool.parameters["required"], "no-such-file")
+        names = tool.parameters.get("required") or tool.parameters["properties"]
+        call = dict.fromkeys(names, "no-such-file")
         try:
             # In a thread of its own, because asyncio.run clears the caller's event loop.
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -737,9 +816,9 @@ def _check_unknown_settings_are_refused(*tools) -> None:
         raise RuntimeError(f"{fn.__name__} does not refuse unknown arguments")
 
 
-_WRITE_TOOLS = (update_context, append_to_context, update_subsection)
-_refuse_unknown_settings(*_WRITE_TOOLS)
-_check_unknown_settings_are_refused(*_WRITE_TOOLS)
+_TOOLS = (get_personal_context, update_context, append_to_context, update_subsection)
+_refuse_unknown_settings(*_TOOLS)
+_check_unknown_settings_are_refused(*_TOOLS)
 
 
 async def _reject_get_sse(scope, receive, send):
