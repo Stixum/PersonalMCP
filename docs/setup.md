@@ -53,7 +53,7 @@ sync](#keeping-local-copies-in-sync).
 - **Architecture:** arm64
 - **Handler:** `server.handler`
 - **Memory:** 512 MB is comfortable; it's a network-bound workload
-- **Timeout:** 30s
+- **Timeout:** 30s. The limits on S3 calls in `server.py` are set to fit inside it
 - **SnapStart:** `PublishedVersions`
 - **Execution role:** `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::<bucket>/*`, plus
   basic CloudWatch Logs

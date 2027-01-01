@@ -200,6 +200,22 @@ def test_something_that_is_not_a_version_is_not_called_out_of_date(s3):
         server.update_context(NAME, "# Rules\n", expected_version="latest")
 
 
+def test_version_line_counts_after_blank_lines(s3):
+    server.update_context(NAME, "\n\n" + server.get_personal_context(NAME) + "more\n")
+    assert s3.text() == START + "more\n"
+
+
+def test_the_version_of_the_text_being_sent_is_not_enough(s3):
+    """It proves nothing about having seen the text that is stored."""
+    new = "# Rules\n\nnew\n"
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, new, expected_version=server._version(new))
+    block = "## Apples\n\npink"
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_subsection(NAME, "apples", block, server._version(block))
+    assert s3.text() == START
+
+
 # --- update_subsection -------------------------------------------------------
 
 def test_overlapping_edits_to_different_headings_both_survive(s3):
@@ -374,6 +390,82 @@ def test_a_save_with_no_clear_answer_says_so(s3, error):
     s3.before_put = [no_answer]
     with pytest.raises(ValueError, match="may or may not"):
         server.append_to_context(NAME, "mine")
+
+
+def _clash_after_resend():
+    raise _error("ConditionalRequestConflict", 409, retries=1)
+
+
+def test_giving_up_after_a_possible_save_does_not_claim_nothing_was_saved(s3):
+    s3.before_put = [_clash_after_resend] * 100
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+def test_any_error_after_a_possible_save_says_it_is_unsure(s3):
+    """The re-read that should settle it can fail too, and so can a later save."""
+    def then_reads_fail():
+        def broken(**_):
+            raise _error("InternalError", 500)
+        s3.get_object = broken
+        _clash_after_resend()
+    s3.before_put = [then_reads_fail]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+def test_a_denied_save_after_a_possible_save_says_it_is_unsure(s3):
+    def denied():
+        raise _error("AccessDenied", 403)
+    s3.before_put = [_clash_after_resend, denied]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+# --- time limits ----------------------------------------------------------------
+
+LAMBDA_TIMEOUT = 30  # docs/setup.md
+
+
+def test_one_slow_call_fits_inside_the_lambda_timeout():
+    """Every try timing out, plus the longest wait between tries, after the last start."""
+    c = server.s3_client.meta.config
+    tries = c.retries["total_max_attempts"]
+    worst_call = tries * (c.connect_timeout + c.read_timeout) + sum(2**i for i in range(tries - 1))
+    assert server._SAVE_DEADLINE + worst_call < LAMBDA_TIMEOUT
+
+
+@pytest.mark.parametrize("clash, message", [
+    (lambda: (_ for _ in ()).throw(_error("PreconditionFailed", 412)), "[Nn]othing was saved"),
+    (_clash_after_resend, "may or may not"),
+])
+def test_a_slow_save_stops_before_lambda_does(s3, clash, message):
+    clock = [0.0]
+
+    def slow_clash():
+        clock[0] += server._SAVE_DEADLINE + 1
+        clash()
+    s3.before_put = [slow_clash]
+    with patch("server.time.monotonic", lambda: clock[0]), \
+         patch.object(s3, "get_object", wraps=s3.get_object) as get, \
+         pytest.raises(ValueError, match=message):
+        server.append_to_context(NAME, "mine")
+    assert "mine" not in s3.text()
+    assert get.call_count == 1  # no second read: it could outlast Lambda too
+
+
+def test_a_slow_read_leaves_no_time_to_save(s3):
+    """A save started late could be cut off by Lambda before it can report."""
+    clock, real = [0.0], s3.get_object
+
+    def slow(**kw):
+        clock[0] += server._SAVE_DEADLINE + 1
+        return real(**kw)
+    s3.get_object = slow
+    with patch("server.time.monotonic", lambda: clock[0]), \
+         pytest.raises(ValueError, match="[Nn]othing was saved"):
+        server.append_to_context(NAME, "mine")
+    assert s3.puts == 0
 
 
 # --- the runtime's own boto3 --------------------------------------------------

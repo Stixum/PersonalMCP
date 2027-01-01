@@ -17,6 +17,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -41,7 +42,11 @@ PORTFOLIO_FILES = [
 mcp = FastMCP("personal-context", stateless_http=True, transport_security=TransportSecuritySettings(
     enable_dns_rebinding_protection=False,
 ))
-s3_client = boto3.client("s3")
+# boto3's defaults (60s timeouts, 5 tries) let one stuck call outlast the Lambda. See
+# _SAVE_DEADLINE before changing these.
+s3_client = boto3.client("s3", config=Config(
+    connect_timeout=2, read_timeout=4, retries={"mode": "standard", "total_max_attempts": 2},
+))
 
 
 def _require_conditional_writes(client) -> None:
@@ -84,6 +89,12 @@ def _fetch(key: str) -> str:
     return content
 
 
+# No S3 call in a save starts later than this many seconds in. With the client's own
+# limits above, the last one ends inside Lambda's 30s timeout, so the caller always gets
+# a message saying what happened to the save.
+_SAVE_DEADLINE = 15
+
+
 def _save_if_unchanged(key: str, build) -> str:
     """
     Save build(current text) to S3 only if the file is still the one that was read.
@@ -93,49 +104,58 @@ def _save_if_unchanged(key: str, build) -> str:
     the saved text.
     """
     bucket = os.environ["S3_BUCKET"]
-
-    def read():
-        response = s3_client.get_object(Bucket=bucket, Key=key)
-        return response["Body"].read().decode("utf-8"), response["ETag"]
-
+    deadline = time.monotonic() + _SAVE_DEADLINE
     unsure = ValueError(
         f"{key} may or may not have been saved: S3 gave no clear answer. Read it again "
         f"and check before retrying."
     )
     pending = None  # (text, etag it replaced) of a save that may have landed unseen
-    for attempt in range(6):
-        if attempt:
-            time.sleep(random.uniform(0, 0.1 * attempt))
-        current, etag = read()
-        if pending and current == pending[0]:
-            break
-        if pending and etag != pending[1]:
-            raise unsure
-        merged = build(current)
-        try:
-            s3_client.put_object(
-                Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
-            )
-            break
-        except BotoCoreError as e:  # timeout or dropped connection
-            raise unsure from e
-        except ClientError as e:
-            meta = e.response.get("ResponseMetadata", {})
-            status = meta.get("HTTPStatusCode", 0)
-            if status >= 500:
+    try:
+        for attempt in range(6):
+            if attempt:
+                time.sleep(random.uniform(0, 0.1 * attempt))
+            if time.monotonic() > deadline:
+                break
+            response = s3_client.get_object(Bucket=bucket, Key=key)
+            current, etag = response["Body"].read().decode("utf-8"), response["ETag"]
+            if pending and current == pending[0]:
+                _cache.pop(key, None)
+                return current
+            if pending and etag != pending[1]:
+                raise unsure
+            merged = build(current)
+            if time.monotonic() > deadline:
+                break
+            try:
+                s3_client.put_object(
+                    Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
+                )
+            except BotoCoreError as e:  # timeout or dropped connection
                 raise unsure from e
-            if status not in (409, 412):
-                raise
-            if meta.get("RetryAttempts"):
-                # boto3 re-sent this by itself, so the clash may be with its own earlier
-                # try, already saved or still on its way.
-                pending = (merged, etag)
-    else:
-        raise unsure if pending else ValueError(
-            f"{key} kept changing during this write. Nothing was saved; try again."
-        )
-    _cache.pop(key, None)
-    return merged
+            except ClientError as e:
+                meta = e.response.get("ResponseMetadata", {})
+                status = meta.get("HTTPStatusCode", 0)
+                if status >= 500:
+                    raise unsure from e
+                if status not in (409, 412):
+                    raise
+                if meta.get("RetryAttempts"):
+                    # boto3 re-sent this by itself, so the clash may be with its own
+                    # earlier try, already saved or still on its way.
+                    pending = (merged, etag)
+            else:
+                _cache.pop(key, None)
+                return merged
+    except (BotoCoreError, ClientError) as e:
+        if pending:
+            raise unsure from e
+        raise
+    if pending:
+        raise unsure
+    raise ValueError(
+        f"{key} could not be saved in time: it kept changing, or S3 was slow. Nothing "
+        f"was saved; try again."
+    )
 
 
 # Reads start with this line. Writes that replace text must send the version back, which

@@ -171,7 +171,7 @@ a different warm container may still be holding a stale copy briefly.
 | Empty content | Raises |
 | No `expected_version` on a replacing write | Raises; nothing saved |
 | Text changed since it was read | Raises; nothing saved. Read again and redo the change |
-| File keeps changing during a write (6 tries) | Raises; nothing saved |
+| File keeps changing during a write (6 tries), or S3 is slow (15s) | Raises; nothing saved |
 | S3 gave no clear answer (timeout, 5xx, or a lost reply) | Raises if it can't settle it; says the write may or may not have been saved |
 | Missing/wrong bearer token | HTTP 401 before any tool runs |
 | `GET /mcp` | HTTP 405 — server-push is unsupported; clients use POST-only |
