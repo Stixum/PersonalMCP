@@ -17,7 +17,8 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.config import Config
+from botocore.exceptions import ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -41,7 +42,11 @@ PORTFOLIO_FILES = [
 mcp = FastMCP("personal-context", stateless_http=True, transport_security=TransportSecuritySettings(
     enable_dns_rebinding_protection=False,
 ))
-s3_client = boto3.client("s3")
+# boto3's defaults (60s timeouts, 5 tries) let one stuck call outlast the Lambda. See
+# _SAVE_DEADLINE before changing these.
+s3_client = boto3.client("s3", config=Config(
+    connect_timeout=2, read_timeout=3, retries={"mode": "standard", "total_max_attempts": 2},
+))
 
 
 def _require_conditional_writes(client) -> None:
@@ -84,6 +89,14 @@ def _fetch(key: str) -> str:
     return content
 
 
+# No S3 call in a save starts later than this many seconds in. A call that gets stuck
+# after that still ends inside Lambda's 30s timeout (18s at worst with the limits above),
+# so the caller gets a message saying what happened to the save. Not covered, because the
+# limits count per step: a reply that trickles in, and several S3 addresses in a row that
+# don't answer.
+_SAVE_DEADLINE = 8
+
+
 def _save_if_unchanged(key: str, build) -> str:
     """
     Save build(current text) to S3 only if the file is still the one that was read.
@@ -93,56 +106,61 @@ def _save_if_unchanged(key: str, build) -> str:
     the saved text.
     """
     bucket = os.environ["S3_BUCKET"]
-
-    def read():
-        response = s3_client.get_object(Bucket=bucket, Key=key)
-        return response["Body"].read().decode("utf-8"), response["ETag"]
-
+    deadline = time.monotonic() + _SAVE_DEADLINE
     unsure = ValueError(
         f"{key} may or may not have been saved: S3 gave no clear answer. Read it again "
         f"and check before retrying."
     )
     pending = None  # (text, etag it replaced) of a save that may have landed unseen
-    for attempt in range(6):
-        if attempt:
-            time.sleep(random.uniform(0, 0.1 * attempt))
-        current, etag = read()
-        if pending and current == pending[0]:
-            break
-        if pending and etag != pending[1]:
-            raise unsure
-        merged = build(current)
-        try:
-            s3_client.put_object(
-                Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
-            )
-            break
-        except BotoCoreError as e:  # timeout or dropped connection
+    try:
+        for attempt in range(6):
+            if attempt:
+                time.sleep(random.uniform(0, 0.1 * attempt))
+            if time.monotonic() > deadline:
+                break
+            response = s3_client.get_object(Bucket=bucket, Key=key)
+            current, etag = response["Body"].read().decode("utf-8"), response["ETag"]
+            if pending and current == pending[0]:
+                _cache.pop(key, None)
+                return current
+            if pending and etag != pending[1]:
+                raise unsure
+            merged = build(current)
+            if time.monotonic() > deadline:
+                break
+            pending_before, pending = pending, (merged, etag)
+            try:
+                s3_client.put_object(
+                    Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
+                )
+            except ClientError as e:
+                meta = e.response.get("ResponseMetadata", {})
+                status = meta.get("HTTPStatusCode", 0)
+                # Only a 4xx on the one and only try is a clear "not saved". If boto3
+                # re-sent the save by itself, its earlier try may have been saved, or
+                # may still be on its way, whatever the last one was told.
+                if 400 <= status < 500 and not meta.get("RetryAttempts"):
+                    pending = pending_before
+                if status not in (409, 412):
+                    raise
+            else:
+                _cache.pop(key, None)
+                return merged
+    except Exception as e:
+        if pending and e is not unsure:
             raise unsure from e
-        except ClientError as e:
-            meta = e.response.get("ResponseMetadata", {})
-            status = meta.get("HTTPStatusCode", 0)
-            if status >= 500:
-                raise unsure from e
-            if status not in (409, 412):
-                raise
-            if meta.get("RetryAttempts"):
-                # boto3 re-sent this by itself, so the clash may be with its own earlier
-                # try, already saved or still on its way.
-                pending = (merged, etag)
-    else:
-        raise unsure if pending else ValueError(
-            f"{key} kept changing during this write. Nothing was saved; try again."
-        )
-    _cache.pop(key, None)
-    return merged
+        raise
+    if pending:
+        raise unsure
+    raise ValueError(
+        f"{key} could not be saved in time: it kept changing, or S3 was slow. Nothing "
+        f"was saved; try again."
+    )
 
 
 # Reads start with this line. Writes that replace text must send the version back, which
-# proves the client saw the text it is replacing. It is never stored in the files.
-_VERSION_LINE_RE = re.compile(
-    r"^[ \t]*<!-- version: ([0-9a-f]{12}) -->[ \t]*(?:\r?\n|\Z)", re.MULTILINE
-)
+# proves the client saw the text it is replacing. It is taken off before saving.
+_VERSION_LINE_RE = re.compile(r"\s*<!-- version: ([0-9a-f]{12}) -->[ \t]*(?:\r?\n|\Z)")
 
 
 def _version(text: str) -> str:
@@ -154,9 +172,13 @@ def _with_version(text: str) -> str:
 
 
 def _split_version(content: str) -> tuple[str, str]:
-    """Return (version on the first line or "", content without any version lines)."""
-    top = _VERSION_LINE_RE.match(content.lstrip())
-    return top.group(1) if top else "", _VERSION_LINE_RE.sub("", content)
+    """
+    Return (version on the first line or "", content without that line).
+
+    Only the line on top comes from a read. One further down is the operator's own text.
+    """
+    top = _VERSION_LINE_RE.match(content)
+    return (top.group(1), content[top.end():]) if top else ("", content)
 
 
 def _check_version(address: str, expected: str, on_top: str, *current: str) -> None:
@@ -369,20 +391,24 @@ def update_context(name: str, content: str, expected_version: str = "") -> str:
         expected_version: Required. The version from the first line of that read, or
             the one returned by your last write to this file.
     """
-    on_top, content = _split_version(content)
+    on_top, text = _split_version(content)
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
-    if not content.strip():
+    if not text.strip():
         raise ValueError("content must be non-empty")
 
     def build(existing: str) -> str:
+        if expected_version and on_top and on_top == _split_version(existing)[0]:
+            # The file itself starts with this line, so it is the operator's own text.
+            _check_version(name, expected_version, "", existing)
+            return content
         _check_version(name, expected_version, on_top, existing)
-        return content
+        return text
 
-    _save_if_unchanged(f"{name}.md", build)
-    return f"Updated {name}.md (version {_version(content)})"
+    saved = _save_if_unchanged(f"{name}.md", build)
+    return f"Updated {name}.md (version {_version(saved)})"
 
 
 @mcp.tool()
@@ -401,7 +427,9 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
         separator: String inserted between existing content and the appended
             content. Defaults to a blank line ("\\n\\n").
     """
-    _, content = _split_version(content)
+    on_top, text = _split_version(content)
+    if on_top in (_version(text), _version(text.strip())):
+        content = text  # copied from a read; any other such line is the operator's text
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"

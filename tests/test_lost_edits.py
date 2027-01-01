@@ -9,6 +9,7 @@ import hashlib
 import io
 import os
 import re
+import ssl
 import threading
 from unittest.mock import patch
 
@@ -153,11 +154,33 @@ def test_old_text_sent_with_a_fresh_version_is_refused(s3):
     assert s3.text() == START.replace("green", "yellow")
 
 
-def test_version_lines_anywhere_in_the_content_are_not_saved(s3):
-    version, _ = read(NAME)
-    parts = [server.get_personal_context(f"{NAME}#{h}") for h in ("apples", "pears")]
-    server.update_context(NAME, "# Rules\n\n" + "\n\n".join(parts) + "\n", version)
-    assert s3.text() == "# Rules\n\n## Apples\n\nred\n\n## Pears\n\ngreen\n"
+EXAMPLE = "```\n<!-- version: 1a2b3c4d5e6f -->\n```\n\n  <!-- version: 1a2b3c4d5e6f -->\n\nend"
+
+
+def test_whole_file_write_keeps_a_version_line_in_the_body(s3):
+    """Only the line on top is ours. One further down is the operator's own text."""
+    text = f"# Rules\n\n{EXAMPLE}\n"
+    server.update_context(NAME, f"<!-- version: {read(NAME)[0]} -->\n{text}")
+    assert s3.text() == text
+
+
+def test_heading_write_keeps_a_version_line_in_the_body(s3):
+    block = f"## Apples\n\n{EXAMPLE}"
+    server.update_subsection(NAME, "apples", block, read(f"{NAME}#apples")[0])
+    assert read(f"{NAME}#apples")[1] == block
+
+
+def test_append_keeps_a_version_line_in_the_body(s3):
+    server.append_to_context(NAME, f"## Plums\n\n{EXAMPLE}")
+    assert s3.text().endswith(f"## Plums\n\n{EXAMPLE}")
+
+
+def test_file_that_starts_with_its_own_version_line_round_trips(s3):
+    """A read puts our line above the file's own, and only ours comes off again."""
+    text = f"<!-- version: 1a2b3c4d5e6f -->\n{START}"
+    s3.files[KEY] = text.encode()
+    server.update_context(NAME, server.get_personal_context(NAME) + "more\n")
+    assert s3.text() == text + "more\n"
 
 
 def test_other_comments_that_mention_a_version_are_kept(s3):
@@ -176,6 +199,54 @@ def test_version_is_accepted_however_it_was_copied(s3, form):
 def test_something_that_is_not_a_version_is_not_called_out_of_date(s3):
     with pytest.raises(ValueError, match="expected_version is required"):
         server.update_context(NAME, "# Rules\n", expected_version="latest")
+
+
+def test_version_line_counts_after_blank_lines(s3):
+    server.update_context(NAME, "\n\n" + server.get_personal_context(NAME) + "more\n")
+    assert s3.text() == START + "more\n"
+
+
+@pytest.mark.parametrize("ending", ["\r\n", "  \n", "\t\r\n"])
+def test_version_line_counts_with_other_line_endings(s3, ending):
+    line, _, text = server.get_personal_context(NAME).partition("\n")
+    server.update_context(NAME, line + ending + text + "more\n")
+    assert s3.text() == START + "more\n"
+
+
+OWN = "<!-- version: 1a2b3c4d5e6f -->\n"
+
+
+def test_file_that_starts_with_its_own_version_line_saves_with_expected_version(s3):
+    """The documented way: the version goes in expected_version, the read's line comes off."""
+    s3.files[KEY] = (OWN + START).encode()
+    version, text = read(NAME)
+    result = server.update_context(NAME, text + "more\n", expected_version=version)
+    assert s3.text() == OWN + START + "more\n"
+    assert read(NAME)[0] in result
+
+
+def test_own_version_line_does_not_hide_an_old_copy(s3):
+    s3.files[KEY] = (OWN + START).encode()
+    version, text = read(NAME)
+    old = server.get_personal_context(NAME)
+    other_edit(s3, "green", "yellow")()
+    now = s3.text()
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, text + "more\n", expected_version=version)
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, old + "more\n", expected_version=read(NAME)[0])
+    assert s3.text() == now
+
+
+def test_the_version_of_the_text_being_sent_is_not_enough(s3):
+    """It proves nothing about having seen the text that is stored."""
+    new = "# Rules\n\nnew\n"
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, new, expected_version=server._version(new))
+    block = "## Apples\n\npink"
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_subsection(NAME, "apples", block, server._version(block))
+    assert s3.text() == START
 
 
 # --- update_subsection -------------------------------------------------------
@@ -255,6 +326,13 @@ def test_identical_overlapping_appends_are_both_kept(s3):
     s3.before_put = [lambda: server.append_to_context(NAME, "same")]
     server.append_to_context(NAME, "same")
     assert s3.text().count("same") == 2
+
+
+def test_append_drops_only_a_version_line_that_came_from_a_read(s3):
+    server.append_to_context(NAME, OWN + "my own notes")
+    assert s3.text().endswith(OWN + "my own notes")
+    server.append_to_context(NAME, server.get_personal_context(f"{NAME}#apples") + "\n")
+    assert s3.text().endswith("my own notes\n\n## Apples\n\nred\n")
 
 
 def test_many_writers_at_once_lose_nothing(s3):
@@ -352,6 +430,115 @@ def test_a_save_with_no_clear_answer_says_so(s3, error):
     s3.before_put = [no_answer]
     with pytest.raises(ValueError, match="may or may not"):
         server.append_to_context(NAME, "mine")
+
+
+def _clash_after_resend():
+    raise _error("ConditionalRequestConflict", 409, retries=1)
+
+
+def test_giving_up_after_a_possible_save_does_not_claim_nothing_was_saved(s3):
+    s3.before_put = [_clash_after_resend] * 100
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+def test_any_error_after_a_possible_save_says_it_is_unsure(s3):
+    """The re-read that should settle it can fail too, and so can a later save."""
+    def then_reads_fail():
+        def broken(**_):
+            raise _error("InternalError", 500)
+        s3.get_object = broken
+        _clash_after_resend()
+    s3.before_put = [then_reads_fail]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+def test_a_denied_save_after_a_possible_save_says_it_is_unsure(s3):
+    def denied():
+        raise _error("AccessDenied", 403)
+    s3.before_put = [_clash_after_resend, denied]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+@pytest.mark.parametrize("code, status", [
+    ("RequestTimeout", 400), ("AccessDenied", 403), ("TooManyRequests", 429),
+])
+def test_an_error_on_boto3s_own_second_try_says_it_is_unsure(s3, code, status):
+    """Try 1 saved and its reply was lost. What try 2 answers says nothing about that."""
+    def go():
+        s3.files[KEY] = (START.rstrip() + "\n\nmine").encode()
+        raise _error(code, status, retries=1)
+    s3.before_put = [go]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+
+
+@pytest.mark.parametrize("error", [
+    ssl.SSLError("broken"), UnicodeDecodeError("utf-8", b"x", 0, 1, "broken"),
+])
+def test_even_an_odd_error_after_a_possible_save_says_it_is_unsure(s3, error):
+    def then_reads_fail():
+        def broken(**_):
+            raise error
+        s3.get_object = broken
+        _clash_after_resend()
+    s3.before_put = [then_reads_fail]
+    with pytest.raises(ValueError, match="may or may not") as e:
+        server.append_to_context(NAME, "mine")
+    assert e.value.__cause__ is error
+
+
+# --- time limits ----------------------------------------------------------------
+
+LAMBDA_TIMEOUT = 30  # docs/setup.md
+
+
+def test_one_stuck_call_fits_inside_the_lambda_timeout():
+    """The last call starts at the deadline, then every step of every try gets stuck."""
+    c = server.s3_client.meta.config
+    assert c.retries["mode"] == "standard"  # legacy retries more, and waits longer
+    tries = c.retries["total_max_attempts"]
+    waits = sum(2**i for i in range(tries - 1))
+    connect = 2 * c.connect_timeout  # TCP, then TLS
+    get = tries * (connect + c.read_timeout) + waits + c.read_timeout  # then the body
+    put = tries * (connect + 1 + c.read_timeout) + waits  # 1s: botocore's 100 Continue
+    spare = 3  # Lambda's and the MCP layer's own work
+    assert server._SAVE_DEADLINE + max(get, put) + spare <= LAMBDA_TIMEOUT
+
+
+@pytest.mark.parametrize("clash, message", [
+    (lambda: (_ for _ in ()).throw(_error("PreconditionFailed", 412)), "[Nn]othing was saved"),
+    (_clash_after_resend, "may or may not"),
+])
+def test_a_slow_save_stops_before_lambda_does(s3, clash, message):
+    clock = [0.0]
+
+    def slow_clash():
+        clock[0] += server._SAVE_DEADLINE + 1
+        clash()
+    s3.before_put = [slow_clash]
+    with patch("server.time.monotonic", lambda: clock[0]), \
+         patch.object(s3, "get_object", wraps=s3.get_object) as get, \
+         pytest.raises(ValueError, match=message):
+        server.append_to_context(NAME, "mine")
+    assert "mine" not in s3.text()
+    assert get.call_count == 1  # no second read: it could outlast Lambda too
+
+
+def test_a_slow_read_leaves_no_time_to_save(s3):
+    """A save started late could be cut off by Lambda before it can report."""
+    clock, real = [0.0], s3.get_object
+
+    def slow(**kw):
+        clock[0] += server._SAVE_DEADLINE + 1
+        return real(**kw)
+    s3.get_object = slow
+    with patch("server.time.monotonic", lambda: clock[0]), \
+         pytest.raises(ValueError, match="[Nn]othing was saved"):
+        server.append_to_context(NAME, "mine")
+    assert s3.puts == 0
 
 
 # --- the runtime's own boto3 --------------------------------------------------

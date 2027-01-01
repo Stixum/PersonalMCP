@@ -79,7 +79,7 @@ replaces the whole file, and versioning is the only undo.
 Several clients write to the same files, so every write is conditional. The server reads
 the object, builds the new text, and saves with `IfMatch` set to the ETag it read. If
 another write got in between, S3 answers 412 (or 409) and the server reads again and
-rebuilds, for up to six tries. That keeps both of two overlapping edits to different headings,
+rebuilds, for up to six tries or 8 seconds. That keeps both of two overlapping edits to different headings,
 and both of two overlapping appends.
 
 `IfMatch` can't see that a *client* is holding an old copy, so reads carry a version that
@@ -89,8 +89,16 @@ again on every retry.
 Some cases can't be settled. S3 may time out or answer 5xx after saving. boto3 also
 re-sends a request by itself when a reply is lost, and if the file has changed again by
 then, the server can't tell whether its own write was saved. It raises and says so, rather
-than risk adding an entry twice or claiming a save that didn't happen. If Lambda's own
-timeout ends the request first, the client gets a bare error: read before repeating.
+than risk adding an entry twice or claiming a save that didn't happen.
+
+That message only helps if it arrives before Lambda's 30-second timeout. So each S3 call
+gets two tries, with 2 seconds for each connection step and 3 for an answer, and a save
+starts no new call after 8 seconds. One stuck call takes 18 seconds at worst, which leaves
+4 to spare.
+
+Two rare cases are not covered, because the limits count per step: a reply that trickles in
+a few bytes at a time, and several S3 addresses in a row that don't answer. Lambda can then
+end the request first, and the client gets a bare error. Read before repeating.
 
 `boto3` comes from the Lambda runtime, so the server checks at startup that it supports
 `IfMatch`. If not, the new version never becomes `Active` and `deploy.sh` stops before
