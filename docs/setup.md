@@ -25,8 +25,8 @@ as you work. See [context-model.md](context-model.md) for what belongs where.
 aws s3 mb s3://personal-context-portfolio-<your-account-id>
 ```
 
-Turn on versioning before you write anything. `update_context` is an unversioned full
-overwrite — versioning is your only undo:
+Turn on versioning before you write anything. `update_context` replaces the whole
+file — versioning is your only undo:
 
 ```bash
 aws s3api put-bucket-versioning \

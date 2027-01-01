@@ -5,10 +5,11 @@
 Personal MCP server. Exposes personal context to any MCP client (Claude Desktop,
 Claude Code, claude.ai) via four tools backed by 10 markdown portfolio files in S3:
 `get_personal_context(section)` (whole file, `section#heading` subsection, or a
-no-arg index), `update_context(name, content)` (full-file replace),
+no-arg index), `update_context(name, content, expected_version)` (full-file replace),
 `append_to_context(name, content)` (incremental append), and
-`update_subsection(name, heading, content)` (heading-addressed in-place replace —
-the write mirror of `get_personal_context("name#heading")`).
+`update_subsection(name, heading, content, expected_version)` (heading-addressed in-place
+replace — the write mirror of `get_personal_context("name#heading")`). `expected_version` is
+the version on the first line of a read; a write from an out-of-date read is refused.
 
 ## Stack
 
@@ -64,8 +65,8 @@ straight to S3; nothing pushes those writes back down to the local directory. As
 
 Preferred — from any MCP client, no shell:
 
-1. `update_subsection(name, heading, content)` — rewrites one heading in place. Default choice.
-2. `update_context(name, content)` — full-file replace; for restructuring or renaming headings.
+1. `update_subsection(name, heading, content, expected_version)` — rewrites one heading in place. Default choice.
+2. `update_context(name, content, expected_version)` — full-file replace; for restructuring or renaming headings.
 3. Verify with `get_personal_context("<name>#<heading>")` after any write.
 
 If a shell write is genuinely needed, pull first and never push blind:

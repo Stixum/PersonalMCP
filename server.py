@@ -10,11 +10,14 @@ Environment variables required:
   S3_BUCKET         - S3 bucket name containing the 10 .md files
 """
 
+import hashlib
 import os
+import random
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -40,6 +43,21 @@ mcp = FastMCP("personal-context", stateless_http=True, transport_security=Transp
 ))
 s3_client = boto3.client("s3")
 
+
+def _require_conditional_writes(client) -> None:
+    """
+    Refuse to start on a boto3 that cannot send IfMatch.
+
+    boto3 comes from the Lambda runtime, not requirements.txt. Failing here fails the
+    SnapStart init, so deploy.sh stops before moving the live alias.
+    """
+    put = client.meta.service_model.operation_model("PutObject")
+    if "IfMatch" not in put.input_shape.members:
+        raise RuntimeError(f"boto3 {boto3.__version__} does not support IfMatch on put_object")
+
+
+_require_conditional_writes(s3_client)
+
 # Process-level cache: persists across warm Lambda invocations.
 # {key: (etag, decoded_content)}. ETag-conditional GETs let S3 short-circuit
 # unchanged files with a 304 (~5ms vs ~30ms for a full body fetch).
@@ -64,6 +82,106 @@ def _fetch(key: str) -> str:
     if etag:
         _cache[key] = (etag, content)
     return content
+
+
+def _save_if_unchanged(key: str, build) -> str:
+    """
+    Save build(current text) to S3 only if the file is still the one that was read.
+
+    On a clash (another writer got in between) the file is read again and `build` is
+    called on the new text, so it must raise if its change no longer applies. Returns
+    the saved text.
+    """
+    bucket = os.environ["S3_BUCKET"]
+
+    def read():
+        response = s3_client.get_object(Bucket=bucket, Key=key)
+        return response["Body"].read().decode("utf-8"), response["ETag"]
+
+    unsure = ValueError(
+        f"{key} may or may not have been saved: S3 gave no clear answer. Read it again "
+        f"and check before retrying."
+    )
+    pending = None  # (text, etag it replaced) of a save that may have landed unseen
+    for attempt in range(6):
+        if attempt:
+            time.sleep(random.uniform(0, 0.1 * attempt))
+        current, etag = read()
+        if pending and current == pending[0]:
+            break
+        if pending and etag != pending[1]:
+            raise unsure
+        merged = build(current)
+        try:
+            s3_client.put_object(
+                Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
+            )
+            break
+        except BotoCoreError as e:  # timeout or dropped connection
+            raise unsure from e
+        except ClientError as e:
+            meta = e.response.get("ResponseMetadata", {})
+            status = meta.get("HTTPStatusCode", 0)
+            if status >= 500:
+                raise unsure from e
+            if status not in (409, 412):
+                raise
+            if meta.get("RetryAttempts"):
+                # boto3 re-sent this by itself, so the clash may be with its own earlier
+                # try, already saved or still on its way.
+                pending = (merged, etag)
+    else:
+        raise unsure if pending else ValueError(
+            f"{key} kept changing during this write. Nothing was saved; try again."
+        )
+    _cache.pop(key, None)
+    return merged
+
+
+# Reads start with this line. Writes that replace text must send the version back, which
+# proves the client saw the text it is replacing. It is never stored in the files.
+_VERSION_LINE_RE = re.compile(
+    r"^[ \t]*<!-- version: ([0-9a-f]{12}) -->[ \t]*(?:\r?\n|\Z)", re.MULTILINE
+)
+
+
+def _version(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def _with_version(text: str) -> str:
+    return f"<!-- version: {_version(text)} -->\n{text}"
+
+
+def _split_version(content: str) -> tuple[str, str]:
+    """Return (version on the first line or "", content without any version lines)."""
+    top = _VERSION_LINE_RE.match(content.lstrip())
+    return top.group(1) if top else "", _VERSION_LINE_RE.sub("", content)
+
+
+def _check_version(address: str, expected: str, on_top: str, *current: str) -> None:
+    """
+    Raise unless the client saw one of the `current` texts.
+
+    `on_top` is the version line left on the content, if any. It is checked as well as
+    `expected`, because old text sent with a fresh version is still old text.
+    """
+    read_again = f'get_personal_context("{address}")'
+    found = re.search(r"\b[0-9a-f]{12}\b", expected.lower())
+    sent = [v for v in (found and found.group(), on_top) if v]
+    if not sent:
+        raise ValueError(
+            f"expected_version is required, and nothing was saved. Read {read_again}, make "
+            f"your change to that text, and send the version from its first line (as "
+            f"expected_version, or by leaving that line at the top of content)."
+        )
+    for version in sent:
+        if version not in map(_version, current):
+            raise ValueError(
+                f"{address} changed since version {version!r} was read, so nothing was "
+                f"saved. Read {read_again} again, redo your change on the new text, and "
+                f"send the new version."
+            )
 
 
 # Matches ATX markdown headings ("## Heading"); group 1 = hashes, group 2 = text.
@@ -204,6 +322,9 @@ def get_personal_context(section: str = "") -> str:
       - section="<name>#<heading-slug>": returns just that subsection of the file
         (slugs come from the index, e.g. "operational-rules#deployment").
 
+    The last two start with a line like "<!-- version: 1a2b3c4d5e6f -->". It is not part
+    of the file. Pass that version as expected_version when writing the same text back.
+
     Available sections: identity, role-and-responsibilities, goals-and-priorities,
     domain-knowledge, communication-style, preferences-and-constraints,
     operational-rules, ai-assistant-instructions, tools-and-systems,
@@ -215,14 +336,14 @@ def get_personal_context(section: str = "") -> str:
             raise ValueError(
                 f"Unknown section {name!r}. Valid sections: {', '.join(PORTFOLIO_FILES)}"
             )
-        return _slice_section(_fetch(f"{name}.md"), heading)
+        return _with_version(_slice_section(_fetch(f"{name}.md"), heading))
 
     if section:
         if section not in PORTFOLIO_FILES:
             raise ValueError(
                 f"Unknown section {section!r}. Valid sections: {', '.join(PORTFOLIO_FILES)}"
             )
-        return _fetch(f"{section}.md")
+        return _with_version(_fetch(f"{section}.md"))
 
     keys = [f"{name}.md" for name in PORTFOLIO_FILES]
     with ThreadPoolExecutor(max_workers=len(keys)) as pool:
@@ -231,9 +352,12 @@ def get_personal_context(section: str = "") -> str:
 
 
 @mcp.tool()
-def update_context(name: str, content: str) -> str:
+def update_context(name: str, content: str, expected_version: str = "") -> str:
     """
     Write a portfolio context file to S3 (replaces entire file).
+
+    Read the file first with get_personal_context("<name>"). If it has changed since that
+    read, nothing is saved and this raises: read it again and redo the change.
 
     Args:
         name: Section name without .md extension. Must be one of:
@@ -242,17 +366,23 @@ def update_context(name: str, content: str) -> str:
             operational-rules, ai-assistant-instructions, tools-and-systems,
             current-projects
         content: Full markdown content to write (replaces the file).
+        expected_version: Required. The version from the first line of that read, or
+            the one returned by your last write to this file.
     """
+    on_top, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
     if not content.strip():
         raise ValueError("content must be non-empty")
-    bucket = os.environ["S3_BUCKET"]
-    s3_client.put_object(Bucket=bucket, Key=f"{name}.md", Body=content.encode("utf-8"))
-    _cache.pop(f"{name}.md", None)
-    return f"Updated {name}.md"
+
+    def build(existing: str) -> str:
+        _check_version(name, expected_version, on_top, existing)
+        return content
+
+    _save_if_unchanged(f"{name}.md", build)
+    return f"Updated {name}.md (version {_version(content)})"
 
 
 @mcp.tool()
@@ -263,7 +393,7 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
     Use this for incremental additions (new entries, sub-sections) so the caller
     does not need to read, regenerate, and rewrite the whole file. The current
     file is fetched, the new content is concatenated with the separator, and the
-    result is written back.
+    result is written back. Entries other clients add at the same time are kept.
 
     Args:
         name: Section name without .md extension (see update_context for the list).
@@ -271,28 +401,33 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
         separator: String inserted between existing content and the appended
             content. Defaults to a blank line ("\\n\\n").
     """
+    _, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
     if not content.strip():
         raise ValueError("content must be non-empty")
-    bucket = os.environ["S3_BUCKET"]
-    existing = s3_client.get_object(Bucket=bucket, Key=f"{name}.md")["Body"].read().decode("utf-8")
-    merged = existing.rstrip() + separator + content
-    s3_client.put_object(Bucket=bucket, Key=f"{name}.md", Body=merged.encode("utf-8"))
-    _cache.pop(f"{name}.md", None)
+    _save_if_unchanged(
+        f"{name}.md", lambda existing: existing.rstrip() + separator + content
+    )
     return f"Appended {len(content)} chars to {name}.md"
 
 
 @mcp.tool()
-def update_subsection(name: str, heading: str, content: str) -> str:
+def update_subsection(
+    name: str, heading: str, content: str, expected_version: str = ""
+) -> str:
     """
     Replace a single subsection of a portfolio file in place, addressed by heading.
 
     This is the write counterpart to get_personal_context("<name>#<heading>"): it
     rewrites only the slice under the matched heading and leaves the rest of the file
     untouched — no need to read, regenerate, and rewrite the whole file.
+
+    Read the subsection first with get_personal_context("<name>#<heading>"). If that
+    subsection has changed since, nothing is saved and this raises: read it again and
+    redo the change. Changes elsewhere in the file are kept and do not get in the way.
 
     Args:
         name: Section name without .md (one of the valid portfolio files).
@@ -305,38 +440,60 @@ def update_subsection(name: str, heading: str, content: str) -> str:
             target — this guards against silently dropping, renaming, or re-leveling
             the heading (which would change its address). To rename or restructure,
             use update_context for a full-file rewrite.
+        expected_version: Required. The version from the first line of that read, or
+            the one returned by your last write to this subsection. The version of a
+            whole-file read also works while nothing in the file has changed, and is
+            needed when content adds another heading of the same or a higher level.
 
     Inter-section spacing is normalized to a single blank line and line endings to LF.
     """
+    on_top, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
         )
     if not content.strip():
         raise ValueError("content must be non-empty")
-    bucket = os.environ["S3_BUCKET"]
-    existing = s3_client.get_object(Bucket=bucket, Key=f"{name}.md")["Body"].read().decode("utf-8")
-    start, end, level, text = _locate_section(
-        existing, heading, exact_only=True, require_unique=True
-    )
-
     new_block = content.strip("\n")
-    first = next((ln for ln in new_block.splitlines() if ln.strip()), "")
-    m = _HEADING_RE.match(first)
-    if not m or len(m.group(1)) != level or _slug(m.group(2)) != _slug(text):
-        raise ValueError(
-            f"Replacement for {name}#{_slug(text)} must begin with the heading "
-            f"{'#' * level} {text!r} (matching level and slug); got {first!r}. "
-            f"Use update_context to rename or restructure."
-        )
 
-    lines = existing.splitlines()
-    before = "\n".join(lines[:start]).rstrip("\n")
-    after = "\n".join(lines[end:]).lstrip("\n")
-    merged = "\n\n".join(p for p in (before, new_block, after) if p).rstrip("\n") + "\n"
-    s3_client.put_object(Bucket=bucket, Key=f"{name}.md", Body=merged.encode("utf-8"))
-    _cache.pop(f"{name}.md", None)
-    return f"Replaced {name}#{_slug(text)} ({len(content)} chars)"
+    def build(existing: str) -> str:
+        start, end, level, text = _locate_section(
+            existing, heading, exact_only=True, require_unique=True
+        )
+        first = next((ln for ln in new_block.splitlines() if ln.strip()), "")
+        m = _HEADING_RE.match(first)
+        if not m or len(m.group(1)) != level or _slug(m.group(2)) != _slug(text):
+            raise ValueError(
+                f"Replacement for {name}#{_slug(text)} must begin with the heading "
+                f"{'#' * level} {text!r} (matching level and slug); got {first!r}. "
+                f"Use update_context to rename or restructure."
+            )
+        adds_heading = sum(lvl <= level for (_, lvl, _) in _headings(new_block)) > 1
+        try:
+            if adds_heading:
+                # A section's version can't see a new neighbour, so sending the same
+                # edit twice would add it twice.
+                _check_version(name, expected_version, on_top, existing)
+            else:
+                _check_version(
+                    f"{name}#{_slug(text)}", expected_version, on_top,
+                    _slice_section(existing, heading), existing,
+                )
+        except ValueError as e:
+            if adds_heading:
+                raise ValueError(
+                    f"content has another heading at level {level} or higher, so this "
+                    f"needs the version of the whole file. {e}"
+                ) from e
+            raise
+        lines = existing.splitlines()
+        before = "\n".join(lines[:start]).rstrip("\n")
+        after = "\n".join(lines[end:]).lstrip("\n")
+        return "\n\n".join(p for p in (before, new_block, after) if p).rstrip("\n") + "\n"
+
+    saved = _save_if_unchanged(f"{name}.md", build)
+    version = _version(_slice_section(saved, heading))
+    return f"Replaced {name}#{_slug(heading)} ({len(content)} chars, version {version})"
 
 
 async def _reject_get_sse(scope, receive, send):

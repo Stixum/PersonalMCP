@@ -18,6 +18,12 @@ def mock_s3_body():
     return body
 
 
+def _version(data: bytes) -> str:
+    """The version a client would have got by reading this whole file."""
+    import server
+    return server._version(data.decode())
+
+
 @pytest.fixture(autouse=True)
 def _clear_cache():
     """Reset the module-level ETag cache between tests."""
@@ -52,7 +58,7 @@ async def test_mcp_initialize_responds(mock_env, mock_s3_body):
     """Authenticated MCP initialize request must get a valid JSON-RPC response."""
     with patch.dict(os.environ, mock_env), \
          patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": mock_s3_body}
+        mock_s3.get_object.return_value = {"Body": mock_s3_body, "ETag": '"x"'}
         from server import create_app
         app = create_app()
         # LifespanManager triggers ASGI lifespan startup (initialises FastMCP task group)
@@ -91,12 +97,14 @@ def test_update_context_writes_to_s3(mock_env):
     """update_context tool must write content to the correct S3 key."""
     with patch.dict(os.environ, mock_env), \
          patch("server.s3_client") as mock_s3:
+        mock_s3.get_object.return_value = {"Body": _body(b"# Old"), "ETag": '"x"'}
         from server import update_context
-        result = update_context("identity", "# New content")
+        result = update_context("identity", "# New content", _version(b"# Old"))
         mock_s3.put_object.assert_called_once_with(
             Bucket="test-bucket",
             Key="identity.md",
             Body=b"# New content",
+            IfMatch='"x"',
         )
         assert "identity" in result
 
@@ -123,7 +131,7 @@ def test_append_to_context_concatenates_and_writes(mock_env):
     body.read.return_value = b"# Identity\n\nExisting content."
     with patch.dict(os.environ, mock_env), \
          patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": body}
+        mock_s3.get_object.return_value = {"Body": body, "ETag": '"x"'}
         from server import append_to_context
         result = append_to_context("identity", "New paragraph.")
         mock_s3.get_object.assert_called_once_with(Bucket="test-bucket", Key="identity.md")
@@ -184,7 +192,7 @@ def test_update_context_invalidates_cache(mock_env, mock_s3_body):
         mock_s3.get_object.return_value = {"Body": mock_s3_body, "ETag": '"abc"'}
         server.get_personal_context("identity")
         assert "identity.md" in server._cache
-        server.update_context("identity", "# Replaced")
+        server.update_context("identity", "# Replaced", _version(mock_s3_body.read()))
         assert "identity.md" not in server._cache
 
 
@@ -294,11 +302,11 @@ _RULES = (
 def test_update_subsection_replaces_in_place(mock_env):
     """Rewrites only the matched subsection; siblings and earlier sections untouched."""
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(_RULES)}
+        mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         from server import update_subsection
         result = update_subsection(
             "operational-rules", "deployment",
-            "## Deployment\n\nDeploy only from a clean tree.",
+            "## Deployment\n\nDeploy only from a clean tree.", _version(_RULES),
         )
         body = mock_s3.put_object.call_args.kwargs["Body"].decode()
         assert "Deploy only from a clean tree." in body
@@ -312,9 +320,9 @@ def test_update_subsection_replaces_in_place(mock_env):
 def test_update_subsection_last_section_eof(mock_env):
     """Replacing the final section (no following heading) works and leaves earlier intact."""
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(_RULES)}
+        mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         from server import update_subsection
-        update_subsection("operational-rules", "security", "## Security\n\nRotate tokens.")
+        update_subsection("operational-rules", "security", "## Security\n\nRotate tokens.", _version(_RULES))
         body = mock_s3.put_object.call_args.kwargs["Body"].decode()
         assert body.rstrip().endswith("Rotate tokens.")
         assert "Never log secrets." not in body
@@ -328,9 +336,9 @@ def test_update_subsection_nested_level(mock_env):
         b"### Rule One\n\nold one\n\n### Rule Two\n\nold two\n\n## Next\n\ntail\n"
     )
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(nested)}
+        mock_s3.get_object.return_value = {"Body": _body(nested), "ETag": '"x"'}
         from server import update_subsection
-        update_subsection("operational-rules", "rule-one", "### Rule One\n\nNEW ONE")
+        update_subsection("operational-rules", "rule-one", "### Rule One\n\nNEW ONE", _version(nested))
         body = mock_s3.put_object.call_args.kwargs["Body"].decode()
         assert "NEW ONE" in body
         assert "old one" not in body
@@ -347,7 +355,7 @@ def test_update_subsection_unknown_section_raises(mock_env):
 
 def test_update_subsection_unknown_heading_lists_available(mock_env):
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(_RULES)}
+        mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         from server import update_subsection
         with pytest.raises(ValueError, match="deployment, security"):
             update_subsection("operational-rules", "nonexistent", "## Nonexistent\n\nx")
@@ -357,7 +365,7 @@ def test_update_subsection_unknown_heading_lists_available(mock_env):
 def test_update_subsection_exact_match_no_substring(mock_env):
     """'deploy' must NOT match 'deployment' for a destructive write."""
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(_RULES)}
+        mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         from server import update_subsection
         with pytest.raises(ValueError, match="not found"):
             update_subsection("operational-rules", "deploy", "## Deploy\n\nx")
@@ -368,7 +376,7 @@ def test_update_subsection_ambiguous_slug_raises(mock_env):
     """A slug shared by 2+ headings raises instead of overwriting the wrong one."""
     dupe = b"# F\n\n## Notes\n\nA.\n\n## Other\n\nB.\n\n## Notes\n\nC.\n"
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(dupe)}
+        mock_s3.get_object.return_value = {"Body": _body(dupe), "ETag": '"x"'}
         from server import update_subsection
         with pytest.raises(ValueError, match="ambiguous"):
             update_subsection("current-projects", "notes", "## Notes\n\nNew.")
@@ -377,7 +385,7 @@ def test_update_subsection_ambiguous_slug_raises(mock_env):
 
 def test_update_subsection_rejects_content_missing_heading(mock_env):
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(_RULES)}
+        mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         from server import update_subsection
         with pytest.raises(ValueError, match="must begin with the heading"):
             update_subsection("operational-rules", "deployment", "Just body, no heading.")
@@ -386,7 +394,7 @@ def test_update_subsection_rejects_content_missing_heading(mock_env):
 
 def test_update_subsection_rejects_wrong_level(mock_env):
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(_RULES)}
+        mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         from server import update_subsection
         with pytest.raises(ValueError, match="must begin with the heading"):
             update_subsection("operational-rules", "deployment", "### Deployment\n\nx")
@@ -403,9 +411,9 @@ def test_update_subsection_rejects_empty_content(mock_env):
 def test_update_subsection_normalizes_spacing(mock_env):
     """No tripled blank lines, exactly one blank line before the following heading."""
     with patch.dict(os.environ, mock_env), patch("server.s3_client") as mock_s3:
-        mock_s3.get_object.return_value = {"Body": _body(_RULES)}
+        mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         from server import update_subsection
-        update_subsection("operational-rules", "deployment", "## Deployment\n\nNew body.")
+        update_subsection("operational-rules", "deployment", "## Deployment\n\nNew body.", _version(_RULES))
         body = mock_s3.put_object.call_args.kwargs["Body"].decode()
         assert "\n\n\n" not in body
         assert "New body.\n\n## Security" in body
@@ -417,7 +425,7 @@ def test_update_subsection_invalidates_cache(mock_env):
         mock_s3.get_object.return_value = {"Body": _body(_RULES), "ETag": '"x"'}
         server.get_personal_context("operational-rules")
         assert "operational-rules.md" in server._cache
-        server.update_subsection("operational-rules", "deployment", "## Deployment\n\nNew.")
+        server.update_subsection("operational-rules", "deployment", "## Deployment\n\nNew.", _version(_RULES))
         assert "operational-rules.md" not in server._cache
 
 
