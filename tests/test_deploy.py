@@ -31,9 +31,9 @@ case "$*" in
     [ "$n" -gt "$last" ] && n=$last
     echo "${states[$n]}" ;;
   *"publish-version"*) echo "7" ;;
-  *"get-alias"*) echo "6" ;;
+  *"get-alias"*) echo "${FAKE_LIVE:-6}" ;;
   *"get-function-url-config"*) echo "https://fake.invalid/" ;;
-  *"list-aliases"*) echo "7" ;;
+  *"list-aliases"*) echo "${FAKE_ALIASES:-7}" ;;
   *"list-versions-by-function"*) printf '4\t5\t6\t7\n' ;;
   *) echo "ok" ;;
 esac
@@ -64,8 +64,8 @@ fi
 printf '%s' "$FAKE_HTTP"
 """
 
-FAKE_PYTHON = '#!/bin/bash\nmkdir -p package\n'
-FAKE_ZIP = '#!/bin/bash\ntouch ../function.zip\n'
+FAKE_PYTHON = '#!/bin/bash\necho "python $*" >> "$CALL_LOG"\nmkdir -p package\n'
+FAKE_ZIP = '#!/bin/bash\necho "zip $(echo *)" >> "$CALL_LOG"\ntouch ../function.zip\n'
 FAKE_SLEEP = '#!/bin/bash\nexit 0\n'
 
 
@@ -74,9 +74,24 @@ def _write_executable(path, content):
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+def _git(cwd, *args):
+    env = {
+        "PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t.invalid",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t.invalid",
+    }
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
 @pytest.fixture
 def run_deploy(tmp_path):
-    """Returns run(states, http) -> (CompletedProcess, list of logged calls)."""
+    """
+    Returns run(states, http) -> (CompletedProcess, list of logged calls).
+
+    The script runs in a real git repo, run.work, whose origin is a folder next to it.
+    """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, content in {
@@ -99,6 +114,13 @@ def run_deploy(tmp_path):
     assert len(lines) - len(kept) == 1, "expected to strip exactly one PATH export"
     script = work / "deploy.sh"
     script.write_text("".join(kept))
+    (work / ".gitignore").write_text("package/\nfunction.zip\n")
+    _git(tmp_path, "init", "--quiet", "--bare", "origin.git")
+    _git(work, "init", "--quiet", "--initial-branch=main")
+    _git(work, "add", ".")
+    _git(work, "commit", "--quiet", "-m", "first")
+    _git(work, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    _git(work, "push", "--quiet", "-u", "origin", "main")
 
     path = f"{bin_dir}:/usr/bin:/bin"
     assert shutil.which("aws", path=path) == str(bin_dir / "aws")
@@ -106,7 +128,8 @@ def run_deploy(tmp_path):
 
     call_log = tmp_path / "calls.log"
 
-    def run(states, http="401", reason="import failed: no module named x", policy=GOOD_POLICY):
+    def run(states, http="401", reason="import failed: no module named x", policy=GOOD_POLICY,
+            args=(), cwd=None, **more_env):
         env = {
             "PATH": path,
             "AWS_PROFILE": "fake-test-profile",
@@ -118,10 +141,12 @@ def run_deploy(tmp_path):
             "FAKE_STATE_REASON": reason,
             "FAKE_HTTP": http,
             "FAKE_POLICY": policy,
+            "HOME": str(tmp_path),
+            **more_env,
         }
         result = subprocess.run(
-            ["/bin/bash", str(script)],
-            cwd=work,
+            ["/bin/bash", str(script), *args],
+            cwd=cwd or work,
             env=env,
             capture_output=True,
             text=True,
@@ -130,6 +155,7 @@ def run_deploy(tmp_path):
         calls = call_log.read_text().splitlines() if call_log.exists() else []
         return result, calls
 
+    run.work = work
     return run
 
 
@@ -219,3 +245,108 @@ def test_conditioned_invoke_grant_is_left_alone(run_deploy):
     assert result.returncode == 0, result.stdout + result.stderr
     assert sum("get-policy" in c for c in calls) == 2
     assert not _called(calls, "add-permission")
+
+
+# --- what gets deployed ---------------------------------------------------------------
+
+def _assert_refused(result, calls, message):
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert "Nothing was deployed" in result.stderr
+    assert not any(c.startswith(("aws ", "python ", "zip ")) for c in calls)
+
+
+@pytest.mark.parametrize("name", ["server.py", "new.py"])
+def test_uncommitted_code_is_not_deployed(run_deploy, name):
+    (run_deploy.work / name).write_text("changed")
+    result, calls = run_deploy(["Active"])
+    _assert_refused(result, calls, "uncommitted changes")
+    assert name in result.stderr
+
+
+def test_unpushed_code_is_not_deployed(run_deploy):
+    (run_deploy.work / "server.py").write_text("changed")
+    _git(run_deploy.work, "commit", "--quiet", "-am", "not pushed")
+    _assert_refused(*run_deploy(["Active"]), "not the same commit as main on GitHub")
+
+
+def test_out_of_date_code_is_not_deployed(run_deploy, tmp_path):
+    """Someone else pushed, and this copy has not fetched since."""
+    _git(tmp_path, "clone", "--quiet", "origin.git", "other")
+    (tmp_path / "other" / "server.py").write_text("newer")
+    _git(tmp_path / "other", "commit", "--quiet", "-am", "newer")
+    _git(tmp_path / "other", "push", "--quiet", "origin", "HEAD:main")
+    _assert_refused(*run_deploy(["Active"]), "not the same commit as main on GitHub")
+
+
+def test_nothing_is_deployed_if_github_cannot_be_reached(run_deploy):
+    _git(run_deploy.work, "remote", "set-url", "origin", str(run_deploy.work / "missing.git"))
+    _assert_refused(*run_deploy(["Active"]), "Could not fetch main")
+
+
+def test_nothing_is_deployed_from_a_folder_without_git(run_deploy):
+    shutil.rmtree(run_deploy.work / ".git")
+    _assert_refused(*run_deploy(["Active"]), "git status failed")
+
+
+def test_it_deploys_its_own_folder_wherever_it_is_started(run_deploy, tmp_path):
+    result, calls = run_deploy(["Active"], cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (run_deploy.work / "function.zip").exists()
+
+
+def test_the_version_says_which_commit_it_is(run_deploy):
+    _, calls = run_deploy(["Active"])
+    commit = _git(run_deploy.work, "rev-parse", "--short", "HEAD")
+    assert commit in next(c for c in calls if "publish-version" in c)
+
+
+def test_the_package_is_built_fresh_for_lambda(run_deploy):
+    (run_deploy.work / "package").mkdir()
+    (run_deploy.work / "package" / "left-over.py").write_text("")
+    _, calls = run_deploy(["Active"])
+    assert next(c for c in calls if c.startswith("zip ")) == "zip auth.py server.py"
+    pip = next(c for c in calls if c.startswith("python "))
+    assert "-r requirements.txt" in pip and "--only-binary=:all:" in pip
+    assert "--platform manylinux2014_aarch64" in pip
+
+
+def test_build_only_needs_no_aws_and_no_clean_repo(run_deploy):
+    """Used on GitHub to test the package that would ship."""
+    (run_deploy.work / "new.py").write_text("")
+    result, calls = run_deploy(["Active"], args=["--build-only"], AWS_PROFILE="")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _called(calls, "zip auth.py server.py")
+    assert not _called(calls, "aws ") and not _called(calls, "curl ")
+    assert "Deployed" not in result.stdout
+
+
+def test_an_unknown_option_does_not_deploy(run_deploy):
+    result, calls = run_deploy(["Active"], args=["--dry-run"])
+    _assert_refused(result, calls, "--dry-run")
+
+
+# --- going live -------------------------------------------------------------------------
+
+def test_the_new_version_goes_live_after_the_code_update_has_finished(run_deploy):
+    _, calls = run_deploy(["Active"])
+    order = ["update-function-code", "wait function-updated", "publish-version", "update-alias"]
+    assert [_index_of(calls, c) for c in order] == sorted(_index_of(calls, c) for c in order)
+    move = next(c for c in calls if "update-alias" in c)
+    assert "--name live" in move and "--function-version 7" in move
+
+
+def test_versions_behind_other_aliases_are_kept(run_deploy):
+    _, calls = run_deploy(["Active"], FAKE_ALIASES="7 4")
+    assert [c.split("--qualifier ")[1] for c in calls if "delete-function" in c] == ["5"]
+
+
+def test_a_deploy_with_no_change_keeps_the_version_below(run_deploy):
+    _, calls = run_deploy(["Active"], FAKE_LIVE="7")
+    assert [c.split("--qualifier ")[1] for c in calls if "delete-function" in c] == ["4", "5"]
+
+
+def test_it_ends_by_asking_for_a_signed_in_read(run_deploy):
+    """A 401 can't show that the new version reaches S3."""
+    result, _ = run_deploy(["Active"])
+    assert "signed-in read" in result.stdout.splitlines()[-1]
