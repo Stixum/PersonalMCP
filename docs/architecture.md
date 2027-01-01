@@ -70,7 +70,30 @@ bundled into the artifact would require a deploy per edit.
 
 It also means **S3 is the source of truth.** Any local copy is a snapshot that drifts the
 moment a client writes through the MCP tools. Enable bucket versioning: `update_context`
-is an unversioned full overwrite, and versioning is the only undo.
+replaces the whole file, and versioning is the only undo.
+
+---
+
+## Concurrent writes
+
+Several clients write to the same files, so every write is conditional. The server reads
+the object, builds the new text, and saves with `IfMatch` set to the ETag it read. If
+another write got in between, S3 answers 412 (or 409) and the server reads again and
+rebuilds, up to six times. That keeps both of two overlapping edits to different headings,
+and both of two overlapping appends.
+
+`IfMatch` can't see that a *client* is holding an old copy, so reads carry a version that
+the replacing writes must send back (see [Versions](tools.md#versions)). It is checked
+again on every retry.
+
+One case can't be settled: boto3 re-sends a request by itself when a reply is lost, and if
+the file has changed again by then, the server can't tell whether its own write was saved.
+It raises and says so, rather than risk adding an entry twice or claiming a save that
+didn't happen.
+
+`boto3` comes from the Lambda runtime, so the server checks at startup that it supports
+`IfMatch`. If not, the new version never becomes `Active` and `deploy.sh` stops before
+moving the alias.
 
 ---
 
@@ -142,7 +165,8 @@ source .venv/bin/activate
 python -m pytest tests/ -v
 ```
 
-36 tests over the tool surface and auth: cache hit/invalidation, index construction,
+Tests over the tool surface, auth, and the deploy script: cache hit/invalidation, index construction,
 heading slicing, and every `update_subsection` guard (exact-match-only, ambiguity,
-heading mismatch, wrong level, spacing normalization, round-trip idempotence). S3 is
+heading mismatch, wrong level, spacing normalization, round-trip idempotence).
+`test_lost_edits.py` runs overlapping and out-of-date writes against an in-memory S3. S3 is
 mocked; there's no live-AWS integration test.

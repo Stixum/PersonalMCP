@@ -1,0 +1,292 @@
+"""
+No write may silently discard another write.
+
+These run the real tools against an in-memory S3 that honours ETag and IfMatch the
+way S3 does, with a hook to slip a second writer in between a tool's read and its
+save. All content here is made up.
+"""
+import hashlib
+import io
+import os
+import re
+import threading
+from unittest.mock import patch
+
+import pytest
+from botocore.exceptions import ClientError
+
+import server
+
+NAME = "operational-rules"
+KEY = f"{NAME}.md"
+START = "# Rules\n\nIntro.\n\n## Apples\n\nred\n\n## Pears\n\ngreen\n"
+
+
+def _error(code, status, retries=0):
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": status, "RetryAttempts": retries},
+        },
+        "PutObject",
+    )
+
+
+class FakeS3:
+    def __init__(self, files):
+        self.files = {k: v.encode() for k, v in files.items()}
+        self.lock = threading.Lock()
+        self.before_put = []  # one callable is popped and run ahead of each put
+        self.puts = 0
+
+    def _etag(self, key):
+        return '"' + hashlib.md5(self.files[key]).hexdigest() + '"'
+
+    def text(self, key=KEY):
+        return self.files[key].decode()
+
+    def get_object(self, Bucket, Key, IfNoneMatch=None):
+        with self.lock:
+            if IfNoneMatch == self._etag(Key):
+                raise _error("304", 304)
+            return {"Body": io.BytesIO(self.files[Key]), "ETag": self._etag(Key)}
+
+    def put_object(self, Bucket, Key, Body, IfMatch=None):
+        if self.before_put:
+            self.before_put.pop(0)()
+        with self.lock:
+            if IfMatch is not None and IfMatch != self._etag(Key):
+                raise _error("PreconditionFailed", 412)
+            self.files[Key] = Body
+            self.puts += 1
+
+
+@pytest.fixture
+def s3():
+    fake = FakeS3({f"{n}.md": f"# {n}\n\ntext\n" for n in server.PORTFOLIO_FILES} | {KEY: START})
+    with patch.dict(os.environ, {"S3_BUCKET": "test-bucket"}), \
+         patch("server.s3_client", fake), patch("server.time.sleep"):
+        server._cache.clear()
+        yield fake
+        server._cache.clear()
+
+
+def read(address):
+    """Read like a client does: returns (version, text without the version line)."""
+    first, _, text = server.get_personal_context(address).partition("\n")
+    return re.fullmatch(r"<!-- version: (\w+) -->", first).group(1), text
+
+
+def other_edit(s3, old, new):
+    """Another writer changes the file directly, outside the tool under test."""
+    def go():
+        s3.files[KEY] = s3.text().replace(old, new).encode()
+    return go
+
+
+# --- reads carry a version ---------------------------------------------------
+
+def test_reads_start_with_a_version_line(s3):
+    assert read(NAME)[1] == START
+    assert read(f"{NAME}#apples")[1] == "## Apples\n\nred"
+
+
+def test_section_version_ignores_edits_elsewhere_in_the_file(s3):
+    before = read(f"{NAME}#apples")[0]
+    other_edit(s3, "green", "yellow")()
+    assert read(f"{NAME}#apples")[0] == before
+    other_edit(s3, "red", "pink")()
+    assert read(f"{NAME}#apples")[0] != before
+
+
+# --- update_context ----------------------------------------------------------
+
+def test_whole_file_write_with_current_version_saves(s3):
+    version, text = read(NAME)
+    result = server.update_context(NAME, text + "more\n", expected_version=version)
+    assert s3.text() == START + "more\n"
+    assert read(NAME)[0] in result  # the next edit needs no re-read
+
+
+def test_whole_file_write_from_an_old_copy_is_refused(s3):
+    version, text = read(NAME)
+    other_edit(s3, "green", "yellow")()
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, text + "more\n", expected_version=version)
+    assert s3.text() == START.replace("green", "yellow")
+
+
+def test_whole_file_write_refused_when_overtaken_between_read_and_save(s3):
+    version, text = read(NAME)
+    s3.before_put = [other_edit(s3, "green", "yellow")]
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, text + "more\n", expected_version=version)
+    assert s3.text() == START.replace("green", "yellow")
+
+
+def test_whole_file_write_without_a_version_is_refused(s3):
+    with pytest.raises(ValueError, match="expected_version is required.*get_personal_context") as e:
+        server.update_context(NAME, "# Rules\n\nnew\n")
+    assert s3.text() == START
+    # Handing out the current version here would let a client overwrite text it never read.
+    assert read(NAME)[0] not in str(e.value)
+
+
+def test_version_line_left_in_the_content_counts_and_is_not_saved(s3):
+    """A client whose tool list predates expected_version can still write."""
+    server.update_context(NAME, server.get_personal_context(NAME) + "more\n")
+    assert s3.text() == START + "more\n"
+    server.update_subsection(
+        NAME, "apples", server.get_personal_context(f"{NAME}#apples") + "\npink"
+    )
+    assert "red\npink\n\n## Pears" in s3.text()
+    server.append_to_context(NAME, server.get_personal_context(f"{NAME}#pears"))
+    assert "version:" not in s3.text()
+
+
+# --- update_subsection -------------------------------------------------------
+
+def test_overlapping_edits_to_different_headings_both_survive(s3):
+    version, _ = read(f"{NAME}#apples")
+    s3.before_put = [other_edit(s3, "green", "yellow")]
+    server.update_subsection(NAME, "apples", "## Apples\n\npink", expected_version=version)
+    assert s3.text() == START.replace("red", "pink").replace("green", "yellow")
+
+
+def test_heading_write_from_an_old_copy_is_refused(s3):
+    version, _ = read(f"{NAME}#apples")
+    other_edit(s3, "red", "crimson")()
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_subsection(NAME, "apples", "## Apples\n\npink", expected_version=version)
+    assert s3.text() == START.replace("red", "crimson")
+
+
+def test_heading_write_refused_when_same_heading_is_overtaken(s3):
+    version, _ = read(f"{NAME}#apples")
+    s3.before_put = [other_edit(s3, "red", "crimson")]
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_subsection(NAME, "apples", "## Apples\n\npink", expected_version=version)
+    assert s3.text() == START.replace("red", "crimson")
+
+
+def test_heading_write_without_a_version_is_refused(s3):
+    with pytest.raises(ValueError, match="expected_version is required.*get_personal_context"):
+        server.update_subsection(NAME, "apples", "## Apples\n\npink")
+    assert s3.text() == START
+
+
+def test_heading_write_accepts_the_whole_file_version(s3):
+    version, _ = read(NAME)
+    server.update_subsection(NAME, "apples", "## Apples\n\npink", expected_version=version)
+    assert "pink" in s3.text()
+
+
+def test_heading_write_returns_the_version_for_the_next_edit(s3):
+    version, _ = read(f"{NAME}#apples")
+    result = server.update_subsection(
+        NAME, "apples", "## Apples\n\npink\n\n\n", expected_version=version
+    )
+    assert read(f"{NAME}#apples")[0] in result
+
+
+# --- append_to_context -------------------------------------------------------
+
+def test_overlapping_appends_both_survive(s3):
+    s3.before_put = [lambda: server.append_to_context(NAME, "second")]
+    server.append_to_context(NAME, "first")
+    assert s3.text() == START.rstrip() + "\n\nsecond\n\nfirst"
+
+
+def test_identical_overlapping_appends_are_both_kept(s3):
+    s3.before_put = [lambda: server.append_to_context(NAME, "same")]
+    server.append_to_context(NAME, "same")
+    assert s3.text().count("same") == 2
+
+
+def test_many_writers_at_once_lose_nothing(s3):
+    done, refused = [], []
+
+    def work(i):
+        try:
+            server.append_to_context(NAME, f"entry-{i}.")
+            done.append(i)
+        except ValueError:
+            refused.append(i)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(20)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(done) + len(refused) == 20
+    for i in range(20):
+        assert s3.text().count(f"entry-{i}.") == (1 if i in done else 0)
+
+
+# --- clashes the tool cannot settle -------------------------------------------
+
+def test_endless_clashes_give_up_loudly(s3):
+    n = iter(range(100))
+    s3.before_put = [lambda: s3.files.update({KEY: f"# Rules\n\n{next(n)}\n".encode()})] * 100
+    with pytest.raises(ValueError, match="[Nn]othing was saved"):
+        server.append_to_context(NAME, "mine")
+    assert "mine" not in s3.text()
+
+
+def test_409_is_retried(s3):
+    def conflict():
+        raise _error("ConditionalRequestConflict", 409)
+    s3.before_put = [conflict]
+    server.append_to_context(NAME, "mine")
+    assert s3.text().count("mine") == 1
+
+
+def test_other_s3_errors_are_not_swallowed(s3):
+    def denied():
+        raise _error("AccessDenied", 403)
+    s3.before_put = [denied]
+    with pytest.raises(ClientError, match="AccessDenied"):
+        server.append_to_context(NAME, "mine")
+
+
+def _landed_but_reply_lost(s3, body, then=lambda: None):
+    """boto3's own retry: try 1 saves but its reply is lost, so try 2 gets a 412."""
+    def go():
+        s3.files[KEY] = body.encode()
+        then()
+        raise _error("PreconditionFailed", 412, retries=1)
+    return go
+
+
+def test_append_that_landed_on_a_lost_reply_is_not_added_twice(s3):
+    s3.before_put = [_landed_but_reply_lost(s3, START.rstrip() + "\n\nmine")]
+    server.append_to_context(NAME, "mine")
+    assert s3.text().count("mine") == 1
+
+
+def test_whole_file_write_that_landed_on_a_lost_reply_succeeds(s3):
+    version, _ = read(NAME)
+    s3.before_put = [_landed_but_reply_lost(s3, "# Rules\n\nnew\n")]
+    assert "Updated" in server.update_context(NAME, "# Rules\n\nnew\n", expected_version=version)
+
+
+def test_lost_reply_then_another_edit_says_it_is_unsure(s3):
+    """Saved or not cannot be told apart here, so the tool must not claim either."""
+    s3.before_put = [_landed_but_reply_lost(
+        s3, START.rstrip() + "\n\nmine", then=other_edit(s3, "red", "crimson"))]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
+    assert s3.text().count("mine") == 1
+
+
+# --- the runtime's own boto3 --------------------------------------------------
+
+def test_startup_fails_if_boto3_cannot_do_conditional_writes():
+    """Fails SnapStart init, so deploy.sh never points the live alias at it."""
+    class Old:
+        class meta:
+            class service_model:
+                @staticmethod
+                def operation_model(_):
+                    return type("Op", (), {"input_shape": type("S", (), {"members": {"Key": 1}})})
+    with pytest.raises(RuntimeError, match="IfMatch"):
+        server._require_conditional_writes(Old)
+    server._require_conditional_writes(server.s3_client)

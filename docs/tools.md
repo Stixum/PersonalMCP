@@ -55,6 +55,8 @@ The summary line is the first non-blank line that isn't a heading, blockquote, r
 table row — so the first sentence of each file is load-bearing. Open files with a plain
 descriptive sentence rather than a bullet.
 
+The other two modes start with a version line, described under [Versions](#versions).
+
 **`section="<name>"`** — the whole file.
 
 **`section="<name>#<heading>"`** — one subsection. Matching tries slug equality first,
@@ -64,7 +66,28 @@ one-shot retry rather than a guess.
 
 ---
 
-## `update_subsection(name, heading, content)`
+## Versions
+
+Reading a file or a subsection returns one extra line at the top:
+
+```
+<!-- version: 1a2b3c4d5e6f -->
+```
+
+It is a fingerprint of the text below it, and it is never stored in the file. The two
+writes that replace text, `update_subsection` and `update_context`, need it back as
+`expected_version`. If the text has changed since that read, the write raises and saves
+nothing. Read again, redo the change on the new text, and send the new version.
+
+- A subsection's version covers only that subsection, its child headings included. Edits
+  elsewhere in the file don't get in the way.
+- Each of those writes returns the new version, so a second edit needs no second read.
+- A client whose tool list predates `expected_version` can leave the version line at the
+  top of `content` instead. Writes strip it before saving.
+
+---
+
+## `update_subsection(name, heading, content, expected_version)`
 
 Replaces one subsection in place. The write mirror of `get_personal_context("name#heading")`,
 and **the write you should reach for by default**.
@@ -74,11 +97,14 @@ update_subsection(
     name="operational-rules",
     heading="7-personal-data-never-enters-any-shared-git-host",
     content="### 7. Personal data never enters any shared git host\n\n...",
+    expected_version="1a2b3c4d5e6f",
 )
 ```
 
-Three guards, all deliberate:
+Four guards, all deliberate:
 
+- **The version must be current.** See [Versions](#versions). The version of a whole-file
+  read also works, as long as nothing in the file has changed.
 - **Exact slug match only.** No substring fallback. Convenient for reading, unacceptable
   for a destructive write.
 - **Ambiguity raises.** If two headings share a slug, it refuses rather than picking one.
@@ -92,20 +118,21 @@ writes are idempotent rather than slowly accreting whitespace.
 
 ---
 
-## `update_context(name, content)`
+## `update_context(name, content, expected_version)`
 
 Full-file replace. Use for restructuring, renaming headings, or changing heading levels —
 the things `update_subsection` refuses to do.
 
-It is a straight overwrite with no merge and no diff. Read the file first, and be aware
-that anything written between your read and your write is lost. Enable S3 bucket
-versioning; it's the only undo.
+It replaces everything, with no merge and no diff. Read the file first: the write is
+refused if anything in the file has changed since that read. Enable S3 bucket versioning;
+it's the only undo.
 
 ---
 
 ## `append_to_context(name, content, separator="\n\n")`
 
-Appends to the end of a file. Fetches, concatenates, writes back.
+Appends to the end of a file. Fetches, concatenates, writes back. Needs no version: if
+another client writes at the same moment, it reads again and both entries are kept.
 
 Useful for genuinely additive entries — a new project block, a new rule at the bottom of
 a list. **Not** for revising something that already exists: appending a correction leaves
@@ -138,5 +165,9 @@ a different warm container may still be holding a stale copy briefly.
 | Ambiguous heading (writes) | Raises; suggests disambiguating or using `update_context` |
 | Replacement heading mismatch | Raises; states the required level and text |
 | Empty content | Raises |
+| No `expected_version` on a replacing write | Raises; nothing saved |
+| Text changed since it was read | Raises; nothing saved. Read again and redo the change |
+| File keeps changing during a write (6 tries) | Raises; nothing saved |
+| S3's reply was lost and the file then changed again | Raises; says the write may or may not have been saved |
 | Missing/wrong bearer token | HTTP 401 before any tool runs |
 | `GET /mcp` | HTTP 405 — server-push is unsupported; clients use POST-only |
