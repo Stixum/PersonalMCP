@@ -159,6 +159,22 @@ read as a heading when it is not, but no text is dropped without a word.
 
 ---
 
+## Size budgets
+
+Each file has a size budget, in characters: 45,000 for `operational-rules` and
+`ai-assistant-instructions`, and 20,000 for every other file. They are set in `SIZE_BUDGETS`
+in `server.py`.
+
+A save that leaves a file over its budget still works. Its reply gives the size and the
+budget. It asks the assistant to tell you once in the chat, to offer to shorten the file, and
+to remove nothing without your yes. It also asks it to give you the text it cuts. The reply
+comes with every save until the file is back under.
+
+The budgets don't keep a file small, they only say when it isn't. A file within its budget is
+under the 50,000 characters where the index says to read by heading.
+
+---
+
 ## `update_subsection(name, heading, content, expected_version, allow_removal=false)`
 
 Replaces one subsection in place. The write mirror of `get_personal_context("name#heading")`,

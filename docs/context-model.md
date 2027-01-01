@@ -27,9 +27,10 @@ a commit message needs the Rules layer and nothing else. One drafting a doc need
 Merge the layers into one file and every task pays for every layer.
 
 **Sizing heuristic:** past roughly 10KB, a file is usually mixing layers and wants to
-split. The exceptions are `operational-rules` and `ai-assistant-instructions`, which grow
-monotonically because they accrete one entry per incident — that's the point of them. Use
-heading-addressed reads on those instead of trying to keep them small.
+split. The exceptions are `operational-rules` and `ai-assistant-instructions`, which gain
+one entry per incident — that's the point of them. Use heading-addressed reads on those, and
+keep each entry to the rule and one line on what taught it. The server has a
+[size budget](tools.md#size-budgets) for every file, and says so when a save goes over it.
 
 ---
 
@@ -354,8 +355,8 @@ An assistant six months out can then discount appropriately instead of treating 
 fact as current.
 
 **Prune on a cadence.** Shipped projects move out of `current-projects.md`. Achieved goals
-leave `goals-and-priorities.md`. Only `operational-rules.md` and
-`ai-assistant-instructions.md` should grow without bound.
+leave `goals-and-priorities.md`. In `operational-rules.md` and
+`ai-assistant-instructions.md`, keep every rule and move the long stories to your own notes.
 
 **Keep the index honest.** The no-argument index is built from headings and the first
 non-heading line of each file. A file that opens with a bullet gets that bullet as its
