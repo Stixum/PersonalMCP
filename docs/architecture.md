@@ -153,8 +153,12 @@ a sign that the alias points at a working auth middleware. The old version answe
 and alias routing takes 10–15 seconds to propagate, so the last step is one signed-in read
 by hand. A 504 during that window means it's still routing to a container
 that isn't up yet. If it never gets a 401, the script exits non-zero, prunes nothing and
-prints the command to roll back. The alias has already moved at that point, so a failed
+prints how to roll back. The alias has already moved at that point, so a failed
 check means the bad version may be live until you run it.
+
+The script also asks the live version before it moves the alias. If that one doesn't answer
+401, an earlier deploy may have gone wrong, and the last good version may be an older one.
+Then the script prunes nothing, and on a failed check it lists the older versions as well.
 
 ---
 

@@ -17,6 +17,10 @@ REPO = Path(__file__).resolve().parent.parent
 
 FAKE_AWS = r"""#!/bin/bash
 echo "aws $*" >> "$CALL_LOG"
+if [ -n "$FAKE_FAIL" ] && [[ "$*" == *"$FAKE_FAIL"* ]]; then
+  echo "AWS said no" >&2
+  exit 254
+fi
 case "$*" in
   *"get-policy"*)
     echo "$FAKE_POLICY" ;;
@@ -34,7 +38,7 @@ case "$*" in
   *"get-alias"*) echo "${FAKE_LIVE:-6}" ;;
   *"get-function-url-config"*) echo "https://fake.invalid/" ;;
   *"list-aliases"*) echo "${FAKE_ALIASES:-7}" ;;
-  *"list-versions-by-function"*) printf '4\t5\t6\t7\n' ;;
+  *"list-versions-by-function"*) echo "${FAKE_VERSIONS:-4 5 6 7}" | tr ' ' '\t' ;;
   *) echo "ok" ;;
 esac
 """
@@ -56,6 +60,12 @@ URL_ONLY_POLICY = (
 
 FAKE_CURL = r"""#!/bin/bash
 echo "curl $*" >> "$CALL_LOG"
+# Until the alias moves, the version that was live before the deploy answers.
+if ! grep -q update-alias "$CALL_LOG"; then
+  IFS=',' read -ra before <<< "${FAKE_HTTP_BEFORE:-401}"
+  n=$(grep -c '^curl ' "$CALL_LOG")
+  FAKE_HTTP="${before[$((n - 1))]:-${before[0]}}"
+fi
 if [ "$FAKE_HTTP" = "timeout" ]; then
   # Real curl prints the -w output and exits 28 when --max-time expires.
   printf '000'
@@ -66,7 +76,7 @@ printf '%s' "$FAKE_HTTP"
 
 FAKE_PYTHON = '#!/bin/bash\necho "python $*" >> "$CALL_LOG"\nmkdir -p package\n[ -z "$EDIT_DURING_BUILD" ] || echo edited > "$EDIT_DURING_BUILD"\n'
 FAKE_ZIP = '#!/bin/bash\necho "zip $(echo *)" >> "$CALL_LOG"\necho "code $(cat server.py)" >> "$CALL_LOG"\ntouch ../function.zip\n'
-FAKE_SLEEP = '#!/bin/bash\nexit 0\n'
+FAKE_SLEEP = '#!/bin/bash\necho "sleep $*" >> "$CALL_LOG"\n'
 
 
 def _write_executable(path, content):
@@ -211,7 +221,7 @@ def test_failed_url_check_exits_nonzero_and_gives_rollback(run_deploy, http):
     assert result.returncode != 0
     assert "✓ Deployed" not in result.stdout
     assert not _called(calls, "delete-function")
-    assert len([c for c in calls if c.startswith("curl ")]) == 12
+    assert len([c for c in calls if c.startswith("curl ")]) == 1 + 12
     assert "--function-version 6" in result.stderr
 
 
@@ -382,3 +392,63 @@ def test_it_ends_by_asking_for_a_signed_in_read(run_deploy):
     """A 401 can't show that the new version reaches S3."""
     result, _ = run_deploy(["Active"])
     assert "signed-in read" in result.stdout.splitlines()[-1]
+
+
+# --- deploying again after a failed check --------------------------------------------------
+
+def test_the_live_version_is_checked_before_the_alias_moves(run_deploy):
+    _, calls = run_deploy(["Active"])
+    assert _index_of(calls, "curl ") < _index_of(calls, "update-alias")
+
+
+@pytest.mark.parametrize("before", ["502", "timeout"])
+def test_nothing_is_deleted_if_the_live_version_was_already_broken(run_deploy, before):
+    """An earlier deploy went wrong, so the last good version is an older one."""
+    result, calls = run_deploy(["Active"], FAKE_HTTP_BEFORE=before)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not _called(calls, "delete-function")
+    assert "v6 did not answer before this deploy" in result.stdout
+
+
+def test_one_failed_request_does_not_count_as_broken(run_deploy):
+    _, calls = run_deploy(["Active"], FAKE_HTTP_BEFORE="timeout,502,401")
+    assert [c.split("--qualifier ")[1] for c in calls if "delete-function" in c] == ["4", "5"]
+    tries = calls[_index_of(calls, "curl "):_index_of(calls, "update-alias")]
+    assert [c.split()[0] for c in tries] == ["curl", "sleep", "curl", "sleep", "curl"]
+
+
+def test_the_way_back_is_not_simply_a_version_that_did_not_answer(run_deploy):
+    """It may be broken, or this machine may have been offline. The script can't tell."""
+    result, _ = run_deploy(["Active"], http="502", FAKE_HTTP_BEFORE="504")
+    assert result.returncode != 0
+    assert "v6 did not answer before this deploy either (last try: HTTP 504)" in result.stderr
+    assert "If that was this machine's network, roll back to v6." in result.stderr
+    assert "--function-version 6" not in result.stderr
+    assert "--function-version <version>" in result.stderr
+    assert "an older one that worked: 4 5\n" in result.stderr
+
+
+@pytest.mark.parametrize("more_env, shown", [
+    ({"FAKE_VERSIONS": "6 7"}, "none"),
+    ({"FAKE_FAIL": "list-versions-by-function"}, "unknown"),
+])
+def test_the_way_back_says_when_there_is_no_older_version_to_name(run_deploy, more_env, shown):
+    result, _ = run_deploy(["Active"], http="502", FAKE_HTTP_BEFORE="502", **more_env)
+    assert f"an older one that worked: {shown}\n" in result.stderr
+    assert "--function-version <version>" in result.stderr
+
+
+def test_the_way_back_is_never_the_version_just_deployed(run_deploy):
+    """Deploying the same code again gives the same version number."""
+    result, _ = run_deploy(["Active"], http="502", FAKE_HTTP_BEFORE="502", FAKE_LIVE="7")
+    assert "roll back to v7" not in result.stderr
+    assert "an older one that worked: 4 5 6\n" in result.stderr
+
+
+@pytest.mark.parametrize("call", ["get-alias", "get-function-url-config"])
+def test_a_failed_look_up_says_that_nothing_went_live(run_deploy, call):
+    result, calls = run_deploy(["Active"], FAKE_FAIL=call)
+    assert result.returncode != 0
+    assert "AWS said no" in result.stderr
+    assert "Alias 'live' was not moved" in result.stderr
+    assert not _called(calls, "update-alias") and not _called(calls, "delete-function")
