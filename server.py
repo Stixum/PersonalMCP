@@ -15,6 +15,7 @@ import os
 import random
 import re
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import boto3
 from botocore.config import Config
@@ -136,10 +137,10 @@ def _save_if_unchanged(key: str, build) -> str:
             except ClientError as e:
                 meta = e.response.get("ResponseMetadata", {})
                 status = meta.get("HTTPStatusCode", 0)
-                # Only a 4xx on the one and only try is a clear "not saved". If boto3
+                # Only a 3xx or 4xx on the one and only try is a clear "not saved". If boto3
                 # re-sent the save by itself, its earlier try may have been saved, or
                 # may still be on its way, whatever the last one was told.
-                if 400 <= status < 500 and not meta.get("RetryAttempts"):
+                if 300 <= status < 500 and not meta.get("RetryAttempts"):
                     pending = pending_before
                 if status not in (409, 412):
                     raise
@@ -215,14 +216,119 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
+# First and last line of a fenced code block. The first may follow a list marker ("- ```").
+# Groups: what is before the fence, the fence, and the rest of the line.
+_FENCE_OPEN_RE = re.compile(r"^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^( *)(`{3,}|~{3,})(\s*)$")
+
+
+def _opening_fence(line: str) -> tuple[str, int, str] | None:
+    """Return (fence, its column, language) if a code block can open on this line."""
+    m = _FENCE_OPEN_RE.match(line)
+    if not m or (m[2][0] == "`" and "`" in m[3]):  # the second is inline code
+        return None
+    return m[2], len(m[1]), m[3].strip()
+
+
+def _code_blocks(content: str) -> tuple[set[int], int | None]:
+    """
+    Return (line indexes inside fenced code blocks, line index of a broken block or None).
+
+    A block is broken if it never closes. Its fence is then ignored, so it changes nothing
+    about the text after it. A block is also broken if another one seems to open inside it
+    ("```sh"), which usually means its own closing line is missing.
+    """
+    lines = [line.expandtabs(4) for line in content.splitlines()]
+    inside: set[int] = set()
+    broken = None
+    never_closes: list[tuple[str, int]] = []  # so a fence like it is not searched for again
+    i = -1
+    while (i := i + 1) < len(lines):
+        opening = _opening_fence(lines[i])
+        if not opening:
+            continue
+        fence, column, _ = opening
+        end, holds_another = None, False
+        if not any(fence.startswith(f) and column <= c for f, c in never_closes):
+            for j in range(i + 1, len(lines)):
+                m = _FENCE_CLOSE_RE.match(lines[j])
+                if m and m[2].startswith(fence) and len(m[1]) <= column + 3:
+                    end = j
+                    break
+                other = _opening_fence(lines[j])
+                if other and other[0].startswith(fence) and other[2]:
+                    holds_another = True
+        if broken is None and (end is None or holds_another):
+            broken = i
+        if end is None:
+            never_closes.append((fence, column))
+        else:
+            inside.update(range(i, end + 1))
+            i = end
+    return inside, broken
+
+
 def _headings(content: str) -> list[tuple[int, int, str]]:
-    """Return (line_index, level, text) for each ATX heading in document order."""
+    """Return (line_index, level, text) for each ATX heading outside code blocks, in order."""
     out = []
+    code, _ = _code_blocks(content)
     for i, line in enumerate(content.splitlines()):
         m = _HEADING_RE.match(line)
-        if m:
+        if m and i not in code:
             out.append((i, len(m.group(1)), m.group(2)))
     return out
+
+
+def _check_closed(content: str) -> None:
+    """Raise if a code block in `content` is broken, a sign that text is missing."""
+    broken = _code_blocks(content)[1]
+    if broken is not None:
+        raise ValueError(
+            f"content has a code block that never closes, or that another one opens in: "
+            f"line {broken + 1} ({content.splitlines()[broken].strip()}). Nothing was "
+            f"saved. If text was cut off, send all of it. If the closing line is missing, "
+            f"add it. If the block is meant to hold ``` lines, put a longer fence (````) "
+            f"around it."
+        )
+
+
+def _check_stray_fence(name: str, existing: str, merged: str, *parts: str) -> None:
+    """
+    Raise if a broken code block already in the file pairs up with a fence in the new text.
+
+    That would hide the headings between them, so they could no longer be read or edited.
+    """
+    broken = _code_blocks(existing)[1]
+    if broken is None:
+        return
+    def names(text):
+        return [h[1:] for h in _headings(text)]
+    if names(merged) != [h for part in parts for h in names(part)]:
+        raise ValueError(
+            f"{name} already has a code block that never closes: line {broken + 1} "
+            f"({existing.splitlines()[broken].strip()}). With this change it would hide "
+            f"headings, so nothing was saved. Fix that block first: read the whole file, "
+            f"add the missing closing line, and save it with update_context."
+        )
+
+
+def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = False) -> None:
+    """Raise if replacing `old` with `new` removes more than a client may have meant to."""
+    if allowed:
+        return
+    def names(text):
+        return Counter(_slug(h) or h for _, _, h in _headings(text))
+    gone = list((names(old) - names(new)).elements())
+    if gone:
+        problem = f"This would remove these headings and the text under them: {', '.join(gone)}."
+    elif whole_file and len(new) * 10 < len(old) * 7:
+        problem = f"This would shrink the file from {len(old)} to {len(new)} characters."
+    else:
+        return
+    raise ValueError(
+        f"{problem} Nothing was saved. If something was left out or cut off, send the full "
+        f"text. If you mean to remove it, or to rename a heading, send allow_removal=true."
+    )
 
 
 def _summary(content: str) -> str:
@@ -374,7 +480,9 @@ def get_personal_context(section: str = "") -> str:
 
 
 @mcp.tool()
-def update_context(name: str, content: str, expected_version: str = "") -> str:
+def update_context(
+    name: str, content: str, expected_version: str = "", allow_removal: bool = False
+) -> str:
     """
     Write a portfolio context file to S3 (replaces entire file).
 
@@ -390,6 +498,9 @@ def update_context(name: str, content: str, expected_version: str = "") -> str:
         content: Full markdown content to write (replaces the file).
         expected_version: Required. The version from the first line of that read, or
             the one returned by your last write to this file.
+        allow_removal: Set to true only if you mean to remove or rename a heading, or to
+            make the file over 30% shorter. Otherwise such a write is refused, because it
+            usually means that content was cut off.
     """
     on_top, text = _split_version(content)
     if name not in PORTFOLIO_FILES:
@@ -398,17 +509,27 @@ def update_context(name: str, content: str, expected_version: str = "") -> str:
         )
     if not text.strip():
         raise ValueError("content must be non-empty")
+    _check_closed(text)
+    old_size = 0
 
     def build(existing: str) -> str:
+        nonlocal old_size
+        old_size = len(existing)
         if expected_version and on_top and on_top == _split_version(existing)[0]:
             # The file itself starts with this line, so it is the operator's own text.
             _check_version(name, expected_version, "", existing)
-            return content
-        _check_version(name, expected_version, on_top, existing)
-        return text
+            new = content
+        else:
+            _check_version(name, expected_version, on_top, existing)
+            new = text
+        _check_removal(existing, new, allow_removal, whole_file=True)
+        return new
 
     saved = _save_if_unchanged(f"{name}.md", build)
-    return f"Updated {name}.md (version {_version(saved)})"
+    return (
+        f"Updated {name}.md ({old_size} to {len(saved)} characters, "
+        f"version {_version(saved)})"
+    )
 
 
 @mcp.tool()
@@ -428,7 +549,8 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
             content. Defaults to a blank line ("\\n\\n").
     """
     on_top, text = _split_version(content)
-    if on_top in (_version(text), _version(text.strip())):
+    lf = text.replace("\r\n", "\n").strip()
+    if on_top in map(_version, (text, lf, lf + "\n")):
         content = text  # copied from a read; any other such line is the operator's text
     if name not in PORTFOLIO_FILES:
         raise ValueError(
@@ -436,22 +558,30 @@ def append_to_context(name: str, content: str, separator: str = "\n\n") -> str:
         )
     if not content.strip():
         raise ValueError("content must be non-empty")
-    _save_if_unchanged(
-        f"{name}.md", lambda existing: existing.rstrip() + separator + content
-    )
+    _check_closed(content)
+    _check_closed(separator + content)
+
+    def build(existing: str) -> str:
+        merged = existing.rstrip() + separator + content
+        _check_stray_fence(name, existing, merged, existing, separator + content)
+        return merged
+
+    _save_if_unchanged(f"{name}.md", build)
     return f"Appended {len(content)} chars to {name}.md"
 
 
 @mcp.tool()
 def update_subsection(
-    name: str, heading: str, content: str, expected_version: str = ""
+    name: str, heading: str, content: str, expected_version: str = "",
+    allow_removal: bool = False,
 ) -> str:
     """
     Replace a single subsection of a portfolio file in place, addressed by heading.
 
     This is the write counterpart to get_personal_context("<name>#<heading>"): it
     rewrites only the slice under the matched heading and leaves the rest of the file
-    untouched — no need to read, regenerate, and rewrite the whole file.
+    untouched — no need to read, regenerate, and rewrite the whole file. That slice
+    includes every smaller heading under it, so send those back too.
 
     Read the subsection first with get_personal_context("<name>#<heading>"). If that
     subsection has changed since, nothing is saved and this raises: read it again and
@@ -472,6 +602,8 @@ def update_subsection(
             the one returned by your last write to this subsection. The version of a
             whole-file read also works while nothing in the file has changed, and is
             needed when content adds another heading of the same or a higher level.
+        allow_removal: Set to true only if you mean to remove or rename a heading under
+            this one. Otherwise leaving one out is refused.
 
     Inter-section spacing is normalized to a single blank line and line endings to LF.
     """
@@ -482,9 +614,12 @@ def update_subsection(
         )
     if not content.strip():
         raise ValueError("content must be non-empty")
+    _check_closed(content)
     new_block = content.strip("\n")
+    old_size, version = 0, ""
 
     def build(existing: str) -> str:
+        nonlocal old_size, version
         start, end, level, text = _locate_section(
             existing, heading, exact_only=True, require_unique=True
         )
@@ -514,14 +649,40 @@ def update_subsection(
                     f"needs the version of the whole file. {e}"
                 ) from e
             raise
+        old = _slice_section(existing, heading)
+        old_size = len(old)
+        _check_removal(old, new_block, allow_removal)
         lines = existing.splitlines()
         before = "\n".join(lines[:start]).rstrip("\n")
         after = "\n".join(lines[end:]).lstrip("\n")
-        return "\n\n".join(p for p in (before, new_block, after) if p).rstrip("\n") + "\n"
+        merged = "\n\n".join(p for p in (before, new_block, after) if p).rstrip("\n") + "\n"
+        _check_stray_fence(name, existing, merged, before, new_block, after)
+        # Worked out before the save, so nothing can fail between saving and replying.
+        version = _version(_slice_section(merged, heading))
+        return merged
 
-    saved = _save_if_unchanged(f"{name}.md", build)
-    version = _version(_slice_section(saved, heading))
-    return f"Replaced {name}#{_slug(heading)} ({len(content)} chars, version {version})"
+    _save_if_unchanged(f"{name}.md", build)
+    return (
+        f"Replaced {name}#{_slug(heading)} ({old_size} to {len(new_block.strip())} "
+        f"characters, version {version})"
+    )
+
+
+def _refuse_unknown_settings(*tools) -> None:
+    """
+    Make write tools refuse arguments they don't have.
+
+    FastMCP ignores them without a word, so a call with dry_run=true would write for real.
+    """
+    for fn in tools:
+        tool = mcp._tool_manager.get_tool(fn.__name__)
+        args = tool.fn_metadata.arg_model
+        args.model_config["extra"] = "forbid"
+        args.model_rebuild(force=True)
+        tool.parameters = args.model_json_schema(by_alias=True)
+
+
+_refuse_unknown_settings(update_context, append_to_context, update_subsection)
 
 
 async def _reject_get_sse(scope, receive, send):

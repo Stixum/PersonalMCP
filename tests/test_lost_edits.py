@@ -160,7 +160,8 @@ EXAMPLE = "```\n<!-- version: 1a2b3c4d5e6f -->\n```\n\n  <!-- version: 1a2b3c4d5
 def test_whole_file_write_keeps_a_version_line_in_the_body(s3):
     """Only the line on top is ours. One further down is the operator's own text."""
     text = f"# Rules\n\n{EXAMPLE}\n"
-    server.update_context(NAME, f"<!-- version: {read(NAME)[0]} -->\n{text}")
+    server.update_context(
+        NAME, f"<!-- version: {read(NAME)[0]} -->\n{text}", allow_removal=True)
     assert s3.text() == text
 
 
@@ -185,7 +186,7 @@ def test_file_that_starts_with_its_own_version_line_round_trips(s3):
 
 def test_other_comments_that_mention_a_version_are_kept(s3):
     text = "<!-- version: 3 -->\n# Rules\n"
-    server.update_context(NAME, text, expected_version=read(NAME)[0])
+    server.update_context(NAME, text, expected_version=read(NAME)[0], allow_removal=True)
     assert s3.text() == text
 
 
@@ -397,7 +398,8 @@ def test_append_that_landed_on_a_lost_reply_is_not_added_twice(s3):
 def test_whole_file_write_that_landed_on_a_lost_reply_succeeds(s3):
     version, _ = read(NAME)
     s3.before_put = [_landed_but_reply_lost(s3, "# Rules\n\nnew\n")]
-    assert "Updated" in server.update_context(NAME, "# Rules\n\nnew\n", expected_version=version)
+    assert "Updated" in server.update_context(
+        NAME, "# Rules\n\nnew\n", expected_version=version, allow_removal=True)
 
 
 def test_lost_reply_then_another_edit_says_it_is_unsure(s3):
@@ -488,6 +490,14 @@ def test_even_an_odd_error_after_a_possible_save_says_it_is_unsure(s3, error):
     with pytest.raises(ValueError, match="may or may not") as e:
         server.append_to_context(NAME, "mine")
     assert e.value.__cause__ is error
+
+
+def test_a_redirect_is_a_clear_no(s3):
+    def redirect():
+        raise _error("TemporaryRedirect", 307)
+    s3.before_put = [redirect]
+    with pytest.raises(ClientError, match="TemporaryRedirect"):
+        server.append_to_context(NAME, "mine")
 
 
 # --- time limits ----------------------------------------------------------------
