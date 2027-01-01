@@ -47,12 +47,10 @@ PORTFOLIO_FILES = [
 ]
 
 # The most characters each file should have. A save that goes over still works, and its reply
-# says so. Rules add up over time, so those two get more room, but stay short enough to read
-# whole (see _LONGEST_ANSWER).
-SIZE_BUDGETS = dict.fromkeys(PORTFOLIO_FILES, 20_000) | {
-    "operational-rules": 45_000,
-    "ai-assistant-instructions": 45_000,
-}
+# says so. Rules add up over time, so the two files that hold them get more room. Every budget
+# is under _LONGEST_ANSWER.
+RULE_FILES = ("operational-rules", "ai-assistant-instructions")
+SIZE_BUDGETS = dict.fromkeys(PORTFOLIO_FILES, 20_000) | dict.fromkeys(RULE_FILES, 45_000)
 
 # Sent to every client when it connects. Claude Code shows it at the start of each session,
 # before any tool is loaded, and cuts it at 4,096 characters. This repo is public: generic
@@ -509,7 +507,7 @@ def _check_removal(old: str, new: str, allowed: bool, *, whole_file: bool = Fals
         missing |= names_even_in_code(_lines(old)[broken:]) - names_even_in_code(_lines(new))
     gone = ", ".join(missing.elements())
     if allowed:
-        return f". Removed headings: {gone}." if gone else ""
+        return f". Removed headings: {gone}" if gone else ""
     if gone:
         kind = "removal"
         problem = f"This would remove these headings and the text under them: {gone}."
@@ -541,13 +539,21 @@ def _note_shared(old: str, new: str) -> str:
 
 
 def _note_size(name: str, saved: str) -> str:
-    """Return a note for the reply if the saved file is over its size budget."""
-    size, budget = len(saved), SIZE_BUDGETS[name]
+    """
+    Return a note for the reply if the saved file is over its size budget.
+
+    Runs after the save, so it must not raise: the client would send the save again.
+    """
+    size, budget = len(saved), SIZE_BUDGETS.get(name)
+    if budget is None or size <= budget:
+        return ""
+    give = "Keep every rule, and give" if name in RULE_FILES else "Give"
     return (
-        f". {name}.md is {size:,} characters, over its budget of {budget:,}. The save worked. "
-        f"Tell the user, and offer to trim the file: move old detail to their own notes and "
-        f"keep every rule. Don't trim it without their yes"
-    ) if size > budget else ""
+        f". {name}.md is {size:,} characters, over its budget of {budget:,}. The save worked, "
+        f"so don't send it again. Tell the user once in this chat, not after every save, and "
+        f"offer to shorten the file. Don't remove anything without their yes. {give} them the "
+        f"text you cut so they can keep it."
+    )
 
 
 def _summary(content: str) -> str:
@@ -996,7 +1002,8 @@ def update_subsection(
         parts = [p + newline * 2 for p in (before, new_block, after) if p]
         _check_join(name, existing, *parts)
         merged = "".join(parts).rstrip("\r\n") + newline
-        # Worked out before the save, so nothing can fail between saving and replying.
+        # Worked out before the save, because a failure after it would hide that it worked.
+        # Only the size note comes later, and it can't fail.
         version = _version(_slice_section(merged, heading))
         notes = _note_shared(existing, merged) + removed
         return merged

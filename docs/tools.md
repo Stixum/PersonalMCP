@@ -166,9 +166,12 @@ Each file has a size budget, in characters: 45,000 for `operational-rules` and
 in `server.py`.
 
 A save that leaves a file over its budget still works. Its reply gives the size and the
-budget, and asks the assistant to tell you and offer a trim. It also says not to trim without
-your yes. Every later save to that file says it again until the file is back under. A file
-within its budget is always short enough to read whole.
+budget. It asks the assistant to tell you once in the chat, to offer to shorten the file, and
+to remove nothing without your yes. It also asks it to give you the text it cuts. The reply
+comes with every save until the file is back under.
+
+The budgets don't keep a file small, they only say when it isn't. A file within its budget is
+under the 50,000 characters where the index says to read by heading.
 
 ---
 

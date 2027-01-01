@@ -41,8 +41,12 @@ def test_a_save_over_the_budget_is_saved_and_the_reply_says_so(s3, tool):
     reply = SAVES[tool]()
     size = len(s3.text())
     assert size > BUDGET and s3.puts == 1
-    assert f"{NAME}.md is {size:,} characters, over its budget of {BUDGET:,}" in reply
-    assert "without their yes" in reply
+    assert reply.endswith(
+        f". {NAME}.md is {size:,} characters, over its budget of {BUDGET:,}. The save worked, "
+        f"so don't send it again. Tell the user once in this chat, not after every save, and "
+        f"offer to shorten the file. Don't remove anything without their yes. Keep every rule, "
+        f"and give them the text you cut so they can keep it."
+    )
 
 
 def test_the_first_text_in_an_empty_file_counts_too(s3):
@@ -50,11 +54,45 @@ def test_the_first_text_in_an_empty_file_counts_too(s3):
     assert "over its budget" in append("x" * (BUDGET + 1))
 
 
-@pytest.mark.parametrize("size, told", [(BUDGET - 1, False), (BUDGET, False), (BUDGET + 1, True)])
-def test_the_budget_itself_is_allowed(s3, size, told):
-    reply = replace_file(filled(size))
-    assert len(s3.text()) == size
+@pytest.mark.parametrize("name", [NAME, OTHER])
+@pytest.mark.parametrize("extra, told", [(-1, False), (0, False), (1, True)])
+def test_the_budget_itself_is_allowed(s3, name, extra, told):
+    size = server.SIZE_BUDGETS[name] + extra
+    reply = replace_file(filled(size), name)
+    assert len(s3.text(f"{name}.md")) == size
     assert ("budget" in reply) is told
+
+
+@pytest.mark.parametrize("extra, told", [(0, False), (1, True)])
+def test_a_version_line_left_on_top_is_not_counted(s3, extra, told):
+    version, _ = read(NAME)
+    text = filled(BUDGET + extra)
+    reply = server.update_context(
+        NAME, f"<!-- version: {version} -->\n{text}", version, allow_removal=True)
+    assert s3.text() == text
+    assert (f"is {BUDGET + extra:,} characters, over" in reply) is told
+
+
+def test_only_the_files_that_hold_rules_say_to_keep_every_rule(s3):
+    for name, budget in server.SIZE_BUDGETS.items():
+        reply = append("x" * (budget + 1), name)
+        holds_rules = name in (NAME, "ai-assistant-instructions")
+        assert ("Keep every rule, and give them the text you cut" in reply) is holds_rules, name
+        assert (". Give them the text you cut so they can keep it." in reply) is not holds_rules
+
+
+@pytest.mark.parametrize("tool", SAVES)
+def test_a_file_without_a_budget_still_gets_a_normal_reply(s3, tool, monkeypatch):
+    monkeypatch.delitem(server.SIZE_BUDGETS, NAME)
+    reply = SAVES[tool]()
+    assert s3.puts == 1 and len(s3.text()) > BUDGET
+    assert "budget" not in reply
+
+
+def test_the_notes_in_one_reply_are_joined_by_one_period(s3):
+    reply = replace_file(filled(BUDGET + 1, "# Rules\n\nIntro.\n\n## Apples\n\n"))
+    assert f"Removed headings: pears. {NAME}.md is " in reply
+    assert ".." not in reply
 
 
 def test_small_saves_say_nothing_about_size(s3):
@@ -95,7 +133,9 @@ def test_the_note_comes_after_the_version_a_second_edit_needs(s3):
 
 def test_every_file_has_a_budget_and_rules_get_more_room(s3):
     assert set(server.SIZE_BUDGETS) == set(server.PORTFOLIO_FILES)
-    assert server.SIZE_BUDGETS[OTHER] < BUDGET
+    # The numbers docs/tools.md gives.
+    assert BUDGET == server.SIZE_BUDGETS["ai-assistant-instructions"] == 45_000
+    assert {b for n, b in server.SIZE_BUDGETS.items() if n not in server.RULE_FILES} == {20_000}
     small = server.SIZE_BUDGETS[OTHER]
     assert f"over its budget of {small:,}" in append("x" * (small + 1), OTHER)
 

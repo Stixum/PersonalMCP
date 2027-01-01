@@ -60,10 +60,10 @@ def test_the_reply_names_what_was_removed(s3):
     version, _ = read(f"{NAME}#fruit")
     reply = server.update_subsection(
         NAME, "fruit", "## Fruit\n\n### Pears\n\ngreen", version, allow_removal=True)
-    assert reply.endswith("Removed headings: apples.")
+    assert reply.endswith("). Removed headings: apples")
     version, text = read(NAME)
     reply = server.update_context(NAME, text[: text.index("## Tools")], version, allow_removal=True)
-    assert reply.endswith("Removed headings: tools.")
+    assert reply.endswith("). Removed headings: tools")
     version, text = read(NAME)
     assert "Removed" not in server.update_context(NAME, text + "x\n", version, allow_removal=True)
 
