@@ -156,6 +156,10 @@ that isn't up yet. If it never gets a 401, the script exits non-zero, prunes not
 prints the command to roll back. The alias has already moved at that point, so a failed
 check means the bad version may be live until you run it.
 
+The script also asks the live version before it moves the alias. If that one doesn't answer
+401, an earlier deploy went wrong and the last good version is an older one. Then the script
+prunes nothing, and on a failed check it lists the older versions to go back to.
+
 ---
 
 ## Failure modes worth knowing

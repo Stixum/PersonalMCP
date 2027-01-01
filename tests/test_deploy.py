@@ -56,6 +56,12 @@ URL_ONLY_POLICY = (
 
 FAKE_CURL = r"""#!/bin/bash
 echo "curl $*" >> "$CALL_LOG"
+# Until the alias moves, the version that was live before the deploy answers.
+if ! grep -q update-alias "$CALL_LOG"; then
+  IFS=',' read -ra before <<< "${FAKE_HTTP_BEFORE:-401}"
+  n=$(grep -c '^curl ' "$CALL_LOG")
+  FAKE_HTTP="${before[$((n - 1))]:-${before[0]}}"
+fi
 if [ "$FAKE_HTTP" = "timeout" ]; then
   # Real curl prints the -w output and exits 28 when --max-time expires.
   printf '000'
@@ -211,7 +217,7 @@ def test_failed_url_check_exits_nonzero_and_gives_rollback(run_deploy, http):
     assert result.returncode != 0
     assert "✓ Deployed" not in result.stdout
     assert not _called(calls, "delete-function")
-    assert len([c for c in calls if c.startswith("curl ")]) == 12
+    assert len([c for c in calls if c.startswith("curl ")]) == 1 + 12
     assert "--function-version 6" in result.stderr
 
 
@@ -382,3 +388,33 @@ def test_it_ends_by_asking_for_a_signed_in_read(run_deploy):
     """A 401 can't show that the new version reaches S3."""
     result, _ = run_deploy(["Active"])
     assert "signed-in read" in result.stdout.splitlines()[-1]
+
+
+# --- deploying again after a failed check --------------------------------------------------
+
+def test_the_live_version_is_checked_before_the_alias_moves(run_deploy):
+    _, calls = run_deploy(["Active"])
+    assert _index_of(calls, "curl ") < _index_of(calls, "update-alias")
+
+
+@pytest.mark.parametrize("before", ["502", "timeout"])
+def test_nothing_is_deleted_if_the_live_version_was_already_broken(run_deploy, before):
+    """An earlier deploy went wrong, so the last good version is an older one."""
+    result, calls = run_deploy(["Active"], FAKE_HTTP_BEFORE=before)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not _called(calls, "delete-function")
+    assert "v6 was not answering before this deploy" in result.stdout
+
+
+def test_one_failed_request_does_not_count_as_broken(run_deploy):
+    _, calls = run_deploy(["Active"], FAKE_HTTP_BEFORE="timeout,502,401")
+    assert [c.split("--qualifier ")[1] for c in calls if "delete-function" in c] == ["4", "5"]
+
+
+def test_the_way_back_is_not_a_version_that_was_already_broken(run_deploy):
+    result, _ = run_deploy(["Active"], http="502", FAKE_HTTP_BEFORE="502")
+    assert result.returncode != 0
+    assert "v6 was not answering before this deploy either" in result.stderr
+    assert "--function-version 6" not in result.stderr
+    assert "--function-version <version>" in result.stderr
+    assert "4 5" in result.stderr
