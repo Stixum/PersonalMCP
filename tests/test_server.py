@@ -99,7 +99,8 @@ def test_update_context_writes_to_s3(mock_env):
          patch("server.s3_client") as mock_s3:
         mock_s3.get_object.return_value = {"Body": _body(b"# Old"), "ETag": '"x"'}
         from server import update_context
-        result = update_context("identity", "# New content", _version(b"# Old"))
+        result = update_context(
+            "identity", "# New content", _version(b"# Old"), allow_removal=True)
         mock_s3.put_object.assert_called_once_with(
             Bucket="test-bucket",
             Key="identity.md",
@@ -192,7 +193,8 @@ def test_update_context_invalidates_cache(mock_env, mock_s3_body):
         mock_s3.get_object.return_value = {"Body": mock_s3_body, "ETag": '"abc"'}
         server.get_personal_context("identity")
         assert "identity.md" in server._cache
-        server.update_context("identity", "# Replaced", _version(mock_s3_body.read()))
+        server.update_context(
+            "identity", "# Replaced", _version(mock_s3_body.read()), allow_removal=True)
         assert "identity.md" not in server._cache
 
 

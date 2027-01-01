@@ -91,10 +91,46 @@ nothing. Read again, redo the change on the new text, and send the new version.
   added, and send the version in `expected_version`.
 - `append_to_context` takes the top line off only if it still matches the text below it,
   which means it was copied straight from a read. Otherwise it is saved as ordinary text.
+  It also matches if the copy lost its last line break or got Windows line endings. It may
+  not if the file itself has those, or starts or ends with blank lines.
+- Not caught: a file whose own first line is the version line of an older state of that
+  same file. An old copy sent with the newest version is then accepted.
 
 ---
 
-## `update_subsection(name, heading, content, expected_version)`
+## What a write refuses
+
+Each of these raises and saves nothing:
+
+- **Losing a heading.** `update_subsection` and `update_context` name the headings the new
+  text would drop. A heading's section includes every smaller heading under it, so send
+  those back too. To remove or rename one on purpose, pass `allow_removal=true`. The
+  reply then names the headings that went.
+- **Shrinking a file a lot.** `update_context` refuses to make a file over 30% shorter
+  without `allow_removal=true`. It usually means the text was cut off.
+- **A code block that never closes**, in any write, or one that another block opens in
+  (a line such as ` ```sh `). Either one usually means a closing line is missing, which can
+  hide the headings after it. The error gives the line. To show ` ``` ` lines inside a
+  block, put a longer fence around it. `allow_removal` does not override this one.
+- **Pairing up with an old stray fence.** If the file already has a block that never closes,
+  new text with a code block could pair up with it and hide headings. The error gives the
+  line to fix first.
+- **Gluing text onto a fence.** With a `separator` that has no line break,
+  `append_to_context` refuses text that would join the file's last line and break a block.
+- **A setting the tool doesn't have**, such as `dry_run`. There is no dry run.
+
+Not caught: text that loses less than 30% and no heading. `update_subsection` has no size
+check either, so its reply gives the old and new size. Look at it.
+
+A `#` line inside a fenced code block is text, not a heading. Only headings that start with
+`#` at the very start of the line count, so losing an indented or underlined one is not
+noticed. Code blocks are found by simple rules that differ from full Markdown in rare cases,
+such as a block that only its list item ends. A write may then be refused, or a `#` line
+read as a heading when it is not, but no text is dropped without a word.
+
+---
+
+## `update_subsection(name, heading, content, expected_version, allow_removal=false)`
 
 Replaces one subsection in place. The write mirror of `get_personal_context("name#heading")`,
 and **the write you should reach for by default**.
@@ -108,7 +144,7 @@ update_subsection(
 )
 ```
 
-Four guards, all deliberate:
+Five guards, all deliberate:
 
 - **The version must be current.** See [Versions](#versions). The version of a whole-file
   read also works, as long as nothing in the file has changed. It is needed when the
@@ -120,20 +156,25 @@ Four guards, all deliberate:
   catches the failure where a model returns just the body and silently deletes the
   heading, or re-levels it and breaks its address. To rename or re-level, use
   `update_context`.
+- **No smaller heading may go missing** unless `allow_removal=true` says so. See
+  [What a write refuses](#what-a-write-refuses).
 
-Inter-section spacing is normalized to one blank line and line endings to LF, so repeated
-writes are idempotent rather than slowly accreting whitespace.
+Inter-section spacing is normalized to one blank line, so repeated writes are idempotent
+rather than slowly accreting whitespace. Line endings in the rest of the file become LF. The
+text you send keeps its own.
 
 ---
 
-## `update_context(name, content, expected_version)`
+## `update_context(name, content, expected_version, allow_removal=false)`
 
 Full-file replace. Use for restructuring, renaming headings, or changing heading levels —
 the things `update_subsection` refuses to do.
 
 It replaces everything, with no merge and no diff. Read the file first: the write is
-refused if anything in the file has changed since that read. Enable S3 bucket versioning;
-it's the only undo.
+refused if anything in the file has changed since that read, or if the new text
+[loses a heading or much of the file](#what-a-write-refuses). Renaming a heading counts as
+losing one, so it needs `allow_removal=true`. Enable S3 bucket versioning; it's the only
+undo.
 
 ---
 
