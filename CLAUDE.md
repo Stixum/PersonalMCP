@@ -23,7 +23,7 @@ the version on the first line of a read; a write from an out-of-date read is ref
 
 | File | Purpose |
 |------|---------|
-| `server.py` | FastMCP + 3 tools + ETag cache + Lambda handler |
+| `server.py` | FastMCP + 4 tools + ETag cache + Lambda handler |
 | `auth.py` | BearerAuthMiddleware (ASGI, hmac.compare_digest) |
 | `deploy.sh` | Build zip and push to Lambda |
 | `placeholder.example/` | **Committed.** Generic templates describing each portfolio file — safe to share, no personal data. |
@@ -66,7 +66,7 @@ straight to S3; nothing pushes those writes back down to the local directory. As
 Preferred — from any MCP client, no shell:
 
 1. `update_subsection(name, heading, content, expected_version)` — rewrites one heading in place. Default choice.
-2. `update_context(name, content, expected_version)` — full-file replace; for restructuring or renaming headings.
+2. `update_context(name, content, expected_version)` — full-file replace; for restructuring or renaming headings. Removing or renaming a heading needs `allow_removal=true`.
 3. Verify with `get_personal_context("<name>#<heading>")` after any write.
 
 If a shell write is genuinely needed, pull first and never push blind:
