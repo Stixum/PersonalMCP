@@ -115,7 +115,7 @@ def run_deploy(tmp_path):
     script = work / "deploy.sh"
     script.write_text("".join(kept))
     (work / ".gitignore").write_text("package/\nfunction.zip\n")
-    _git(tmp_path, "init", "--quiet", "--bare", "origin.git")
+    _git(tmp_path, "init", "--quiet", "--bare", "--initial-branch=main", "origin.git")
     _git(work, "init", "--quiet", "--initial-branch=main")
     _git(work, "add", ".")
     _git(work, "commit", "--quiet", "-m", "first")
