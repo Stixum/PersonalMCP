@@ -64,8 +64,8 @@ fi
 printf '%s' "$FAKE_HTTP"
 """
 
-FAKE_PYTHON = '#!/bin/bash\necho "python $*" >> "$CALL_LOG"\nmkdir -p package\n'
-FAKE_ZIP = '#!/bin/bash\necho "zip $(echo *)" >> "$CALL_LOG"\ntouch ../function.zip\n'
+FAKE_PYTHON = '#!/bin/bash\necho "python $*" >> "$CALL_LOG"\nmkdir -p package\n[ -z "$EDIT_DURING_BUILD" ] || echo edited > "$EDIT_DURING_BUILD"\n'
+FAKE_ZIP = '#!/bin/bash\necho "zip $(echo *)" >> "$CALL_LOG"\necho "code $(cat server.py)" >> "$CALL_LOG"\ntouch ../function.zip\n'
 FAKE_SLEEP = '#!/bin/bash\nexit 0\n'
 
 
@@ -105,7 +105,7 @@ def run_deploy(tmp_path):
 
     work = tmp_path / "work"
     work.mkdir()
-    (work / "server.py").write_text("")
+    (work / "server.py").write_text("from main")
     (work / "auth.py").write_text("")
     (work / "requirements.txt").write_text("")
 
@@ -292,7 +292,38 @@ def test_nothing_is_deployed_from_a_folder_without_git(run_deploy):
 def test_it_deploys_its_own_folder_wherever_it_is_started(run_deploy, tmp_path):
     result, calls = run_deploy(["Active"], cwd=tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (run_deploy.work / "function.zip").exists()
+    assert _called(calls, "code from main")
+    assert _called(calls, "--zip-file fileb://function.zip")
+
+
+def test_an_edit_during_the_build_is_not_deployed(run_deploy):
+    result, calls = run_deploy(
+        ["Active"], EDIT_DURING_BUILD=str(run_deploy.work / "server.py"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (run_deploy.work / "server.py").read_text() == "edited\n"
+    assert _called(calls, "code from main")
+
+
+def test_an_edit_hidden_from_git_status_is_not_deployed(run_deploy):
+    _git(run_deploy.work, "update-index", "--assume-unchanged", "server.py")
+    (run_deploy.work / "server.py").write_text("hidden")
+    _, calls = run_deploy(["Active"])
+    assert _called(calls, "code from main")
+
+
+def test_a_tag_named_main_is_not_taken_for_the_branch(run_deploy):
+    (run_deploy.work / "server.py").write_text("changed")
+    _git(run_deploy.work, "commit", "--quiet", "-am", "only on a tag")
+    _git(run_deploy.work, "tag", "main")
+    _git(run_deploy.work, "push", "--quiet", "origin", "refs/tags/main")
+    _assert_refused(*run_deploy(["Active"]), "not the same commit as main on GitHub")
+
+
+def test_the_temporary_build_folder_is_removed(run_deploy, tmp_path):
+    (tmp_path / "tmp").mkdir()
+    for states in (["Active"], ["Failed"]):
+        run_deploy(states, TMPDIR=str(tmp_path / "tmp"))
+        assert list((tmp_path / "tmp").iterdir()) == []
 
 
 def test_the_version_says_which_commit_it_is(run_deploy):
@@ -301,10 +332,11 @@ def test_the_version_says_which_commit_it_is(run_deploy):
     assert commit in next(c for c in calls if "publish-version" in c)
 
 
-def test_the_package_is_built_fresh_for_lambda(run_deploy):
+@pytest.mark.parametrize("args", [[], ["--build-only"]])
+def test_the_package_is_built_fresh_for_lambda(run_deploy, args):
     (run_deploy.work / "package").mkdir()
     (run_deploy.work / "package" / "left-over.py").write_text("")
-    _, calls = run_deploy(["Active"])
+    _, calls = run_deploy(["Active"], args=args)
     assert next(c for c in calls if c.startswith("zip ")) == "zip auth.py server.py"
     pip = next(c for c in calls if c.startswith("python "))
     assert "-r requirements.txt" in pip and "--only-binary=:all:" in pip

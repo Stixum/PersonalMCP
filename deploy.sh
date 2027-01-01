@@ -57,13 +57,19 @@ echo "→ Checking that this is main, as it is on GitHub..."
 CHANGES=$(git status --porcelain) || refuse "git status failed, so the code can't be checked."
 [ -z "${CHANGES}" ] || refuse "This folder has uncommitted changes:
 ${CHANGES}"
-GIT_TERMINAL_PROMPT=0 git fetch --quiet origin main \
+GIT_TERMINAL_PROMPT=0 git fetch --quiet origin refs/heads/main \
   || refuse "Could not fetch main from GitHub, so the code can't be checked."
 COMMIT=$(git rev-parse HEAD)
 MAIN=$(git rev-parse FETCH_HEAD)
 [ "${COMMIT}" = "${MAIN}" ] \
   || refuse "This is ${COMMIT:0:7}, not the same commit as main on GitHub (${MAIN:0:7})."
 echo "  ✓ ${COMMIT:0:7}"
+
+# Build from the commit, not from this folder, so an edit made from here on can't ship.
+BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/deploy.XXXXXX")
+trap 'rm -rf "${BUILD_DIR}"' EXIT
+git archive "${COMMIT}" | tar -x -C "${BUILD_DIR}" || refuse "Could not copy ${COMMIT:0:7}."
+cd "${BUILD_DIR}"
 
 # Invoke grant for the Function URL. Since late 2025 a URL with auth type NONE needs
 # lambda:InvokeFunction for "*" as well as lambda:InvokeFunctionUrl. That grant must
