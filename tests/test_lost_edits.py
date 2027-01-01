@@ -13,7 +13,7 @@ import threading
 from unittest.mock import patch
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 
 import server
 
@@ -144,6 +144,40 @@ def test_version_line_left_in_the_content_counts_and_is_not_saved(s3):
     assert "version:" not in s3.text()
 
 
+def test_old_text_sent_with_a_fresh_version_is_refused(s3):
+    """The version line still on top of the old text gives it away."""
+    old = server.get_personal_context(NAME)
+    other_edit(s3, "green", "yellow")()
+    with pytest.raises(ValueError, match="changed since"):
+        server.update_context(NAME, old + "more\n", expected_version=read(NAME)[0])
+    assert s3.text() == START.replace("green", "yellow")
+
+
+def test_version_lines_anywhere_in_the_content_are_not_saved(s3):
+    version, _ = read(NAME)
+    parts = [server.get_personal_context(f"{NAME}#{h}") for h in ("apples", "pears")]
+    server.update_context(NAME, "# Rules\n\n" + "\n\n".join(parts) + "\n", version)
+    assert s3.text() == "# Rules\n\n## Apples\n\nred\n\n## Pears\n\ngreen\n"
+
+
+def test_other_comments_that_mention_a_version_are_kept(s3):
+    text = "<!-- version: 3 -->\n# Rules\n"
+    server.update_context(NAME, text, expected_version=read(NAME)[0])
+    assert s3.text() == text
+
+
+@pytest.mark.parametrize("form", [" {} ", "<!-- version: {} -->", "version: {}", '"{}"'])
+def test_version_is_accepted_however_it_was_copied(s3, form):
+    version, text = read(NAME)
+    server.update_context(NAME, text + "more\n", expected_version=form.format(version).upper())
+    assert s3.text() == START + "more\n"
+
+
+def test_something_that_is_not_a_version_is_not_called_out_of_date(s3):
+    with pytest.raises(ValueError, match="expected_version is required"):
+        server.update_context(NAME, "# Rules\n", expected_version="latest")
+
+
 # --- update_subsection -------------------------------------------------------
 
 def test_overlapping_edits_to_different_headings_both_survive(s3):
@@ -187,6 +221,26 @@ def test_heading_write_returns_the_version_for_the_next_edit(s3):
         NAME, "apples", "## Apples\n\npink\n\n\n", expected_version=version
     )
     assert read(f"{NAME}#apples")[0] in result
+
+
+def test_resending_an_edit_that_adds_a_heading_does_not_add_it_twice(s3):
+    """The section's own version can't see the added neighbour, so it isn't enough."""
+    block = "## Apples\n\nred\n\n## Plums\n\nblue"
+    section_version, _ = read(f"{NAME}#apples")
+    file_version, _ = read(NAME)
+    with pytest.raises(ValueError, match="whole file"):
+        server.update_subsection(NAME, "apples", block, expected_version=section_version)
+    server.update_subsection(NAME, "apples", block, expected_version=file_version)
+    with pytest.raises(ValueError):
+        server.update_subsection(NAME, "apples", block, expected_version=file_version)
+    assert s3.text().count("## Plums") == 1
+
+
+def test_adding_a_child_heading_needs_only_the_section_version(s3):
+    version, _ = read(f"{NAME}#apples")
+    block = "## Apples\n\nred\n\n### Plums\n\nblue"
+    server.update_subsection(NAME, "apples", block, expected_version=version)
+    assert "### Plums" in s3.text()
 
 
 # --- append_to_context -------------------------------------------------------
@@ -275,6 +329,29 @@ def test_lost_reply_then_another_edit_says_it_is_unsure(s3):
     with pytest.raises(ValueError, match="may or may not"):
         server.append_to_context(NAME, "mine")
     assert s3.text().count("mine") == 1
+
+
+def test_first_try_landing_after_a_409_is_not_added_twice(s3):
+    """boto3's retry clashes with its own first try, which lands only later."""
+    def conflict():
+        raise _error("ConditionalRequestConflict", 409, retries=1)
+
+    def first_try_lands():
+        s3.files[KEY] = (START.rstrip() + "\n\nmine").encode()
+    s3.before_put = [conflict, first_try_lands]
+    server.append_to_context(NAME, "mine")
+    assert s3.text().count("mine") == 1
+
+
+@pytest.mark.parametrize("error", [
+    _error("ServiceUnavailable", 503), ReadTimeoutError(endpoint_url="http://s3"),
+])
+def test_a_save_with_no_clear_answer_says_so(s3, error):
+    def no_answer():
+        raise error
+    s3.before_put = [no_answer]
+    with pytest.raises(ValueError, match="may or may not"):
+        server.append_to_context(NAME, "mine")
 
 
 # --- the runtime's own boto3 --------------------------------------------------

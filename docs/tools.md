@@ -83,7 +83,8 @@ nothing. Read again, redo the change on the new text, and send the new version.
   elsewhere in the file don't get in the way.
 - Each of those writes returns the new version, so a second edit needs no second read.
 - A client whose tool list predates `expected_version` can leave the version line at the
-  top of `content` instead. Writes strip it before saving.
+  top of `content` instead. Writes strip these lines before saving, and a version line
+  left on top is checked too, since old text sent with a fresh version is still old text.
 
 ---
 
@@ -104,7 +105,8 @@ update_subsection(
 Four guards, all deliberate:
 
 - **The version must be current.** See [Versions](#versions). The version of a whole-file
-  read also works, as long as nothing in the file has changed.
+  read also works, as long as nothing in the file has changed. It is needed when the
+  replacement adds another heading of the same or a higher level.
 - **Exact slug match only.** No substring fallback. Convenient for reading, unacceptable
   for a destructive write.
 - **Ambiguity raises.** If two headings share a slug, it refuses rather than picking one.
@@ -168,6 +170,6 @@ a different warm container may still be holding a stale copy briefly.
 | No `expected_version` on a replacing write | Raises; nothing saved |
 | Text changed since it was read | Raises; nothing saved. Read again and redo the change |
 | File keeps changing during a write (6 tries) | Raises; nothing saved |
-| S3's reply was lost and the file then changed again | Raises; says the write may or may not have been saved |
+| S3 gave no clear answer (timeout, 5xx, or a lost reply) | Raises if it can't settle it; says the write may or may not have been saved |
 | Missing/wrong bearer token | HTTP 401 before any tool runs |
 | `GET /mcp` | HTTP 405 — server-push is unsupported; clients use POST-only |

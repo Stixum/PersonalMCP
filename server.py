@@ -17,7 +17,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -98,33 +98,40 @@ def _save_if_unchanged(key: str, build) -> str:
         response = s3_client.get_object(Bucket=bucket, Key=key)
         return response["Body"].read().decode("utf-8"), response["ETag"]
 
+    unsure = ValueError(
+        f"{key} may or may not have been saved: S3 gave no clear answer. Read it again "
+        f"and check before retrying."
+    )
+    pending = None  # (text, etag it replaced) of a save that may have landed unseen
     for attempt in range(6):
+        if attempt:
+            time.sleep(random.uniform(0, 0.1 * attempt))
         current, etag = read()
+        if pending and current == pending[0]:
+            break
+        if pending and etag != pending[1]:
+            raise unsure
         merged = build(current)
         try:
             s3_client.put_object(
                 Bucket=bucket, Key=key, Body=merged.encode("utf-8"), IfMatch=etag
             )
+            break
+        except BotoCoreError as e:  # timeout or dropped connection
+            raise unsure from e
         except ClientError as e:
             meta = e.response.get("ResponseMetadata", {})
-            if meta.get("HTTPStatusCode") not in (409, 412):
+            status = meta.get("HTTPStatusCode", 0)
+            if status >= 500:
+                raise unsure from e
+            if status not in (409, 412):
                 raise
             if meta.get("RetryAttempts"):
-                # boto3 re-sent this by itself, so an earlier try may have been saved
-                # with its reply lost, and the clash may be with our own write.
-                now, now_etag = read()
-                if now == merged:
-                    break
-                if now_etag != etag:
-                    raise ValueError(
-                        f"{key} changed during this write, which may or may not have been "
-                        f"saved. Read it again and check before retrying."
-                    ) from e
-            time.sleep(random.uniform(0, 0.1 * (attempt + 1)))
-            continue
-        break
+                # boto3 re-sent this by itself, so the clash may be with its own earlier
+                # try, already saved or still on its way.
+                pending = (merged, etag)
     else:
-        raise ValueError(
+        raise unsure if pending else ValueError(
             f"{key} kept changing during this write. Nothing was saved; try again."
         )
     _cache.pop(key, None)
@@ -133,7 +140,9 @@ def _save_if_unchanged(key: str, build) -> str:
 
 # Reads start with this line. Writes that replace text must send the version back, which
 # proves the client saw the text it is replacing. It is never stored in the files.
-_VERSION_LINE_RE = re.compile(r"\s*<!-- version: (\w+) -->[ \t]*(?:\r?\n|$)")
+_VERSION_LINE_RE = re.compile(
+    r"^[ \t]*<!-- version: ([0-9a-f]{12}) -->[ \t]*(?:\r?\n|\Z)", re.MULTILINE
+)
 
 
 def _version(text: str) -> str:
@@ -145,26 +154,34 @@ def _with_version(text: str) -> str:
 
 
 def _split_version(content: str) -> tuple[str, str]:
-    """Split a leading version line off `content`; returns (version or "", the rest)."""
-    m = _VERSION_LINE_RE.match(content)
-    return (m.group(1), content[m.end():]) if m else ("", content)
+    """Return (version on the first line or "", content without any version lines)."""
+    top = _VERSION_LINE_RE.match(content.lstrip())
+    return top.group(1) if top else "", _VERSION_LINE_RE.sub("", content)
 
 
-def _check_version(address: str, expected: str, *current: str) -> None:
-    """Raise unless `expected` is the version of one of the `current` texts."""
+def _check_version(address: str, expected: str, on_top: str, *current: str) -> None:
+    """
+    Raise unless the client saw one of the `current` texts.
+
+    `on_top` is the version line left on the content, if any. It is checked as well as
+    `expected`, because old text sent with a fresh version is still old text.
+    """
     read_again = f'get_personal_context("{address}")'
-    if not expected:
+    found = re.search(r"\b[0-9a-f]{12}\b", expected.lower())
+    sent = [v for v in (found and found.group(), on_top) if v]
+    if not sent:
         raise ValueError(
             f"expected_version is required, and nothing was saved. Read {read_again}, make "
             f"your change to that text, and send the version from its first line (as "
             f"expected_version, or by leaving that line at the top of content)."
         )
-    if expected not in map(_version, current):
-        raise ValueError(
-            f"{address} changed since version {expected!r} was read, so nothing was saved. "
-            f"Read {read_again} again, redo your change on the new text, and send the new "
-            f"version."
-        )
+    for version in sent:
+        if version not in map(_version, current):
+            raise ValueError(
+                f"{address} changed since version {version!r} was read, so nothing was "
+                f"saved. Read {read_again} again, redo your change on the new text, and "
+                f"send the new version."
+            )
 
 
 # Matches ATX markdown headings ("## Heading"); group 1 = hashes, group 2 = text.
@@ -352,7 +369,7 @@ def update_context(name: str, content: str, expected_version: str = "") -> str:
         expected_version: Required. The version from the first line of that read, or
             the one returned by your last write to this file.
     """
-    sent_version, content = _split_version(content)
+    on_top, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
@@ -361,7 +378,7 @@ def update_context(name: str, content: str, expected_version: str = "") -> str:
         raise ValueError("content must be non-empty")
 
     def build(existing: str) -> str:
-        _check_version(name, expected_version or sent_version, existing)
+        _check_version(name, expected_version, on_top, existing)
         return content
 
     _save_if_unchanged(f"{name}.md", build)
@@ -425,11 +442,12 @@ def update_subsection(
             use update_context for a full-file rewrite.
         expected_version: Required. The version from the first line of that read, or
             the one returned by your last write to this subsection. The version of a
-            whole-file read also works while nothing in the file has changed.
+            whole-file read also works while nothing in the file has changed, and is
+            needed when content adds another heading of the same or a higher level.
 
     Inter-section spacing is normalized to a single blank line and line endings to LF.
     """
-    sent_version, content = _split_version(content)
+    on_top, content = _split_version(content)
     if name not in PORTFOLIO_FILES:
         raise ValueError(
             f"Unknown context file: {name!r}. Valid names: {', '.join(PORTFOLIO_FILES)}"
@@ -450,12 +468,24 @@ def update_subsection(
                 f"{'#' * level} {text!r} (matching level and slug); got {first!r}. "
                 f"Use update_context to rename or restructure."
             )
-        _check_version(
-            f"{name}#{_slug(text)}",
-            expected_version or sent_version,
-            _slice_section(existing, heading),
-            existing,
-        )
+        adds_heading = sum(lvl <= level for (_, lvl, _) in _headings(new_block)) > 1
+        try:
+            if adds_heading:
+                # A section's version can't see a new neighbour, so sending the same
+                # edit twice would add it twice.
+                _check_version(name, expected_version, on_top, existing)
+            else:
+                _check_version(
+                    f"{name}#{_slug(text)}", expected_version, on_top,
+                    _slice_section(existing, heading), existing,
+                )
+        except ValueError as e:
+            if adds_heading:
+                raise ValueError(
+                    f"content has another heading at level {level} or higher, so this "
+                    f"needs the version of the whole file. {e}"
+                ) from e
+            raise
         lines = existing.splitlines()
         before = "\n".join(lines[:start]).rstrip("\n")
         after = "\n".join(lines[end:]).lstrip("\n")
